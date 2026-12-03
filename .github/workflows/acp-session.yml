@@ -45,9 +45,9 @@ jobs:
     concurrency:
       group: deca-acp-${{ github.event.inputs.session_id }}
       cancel-in-progress: true
-    # 20 min idle hold plus work headroom; still far under GitHub's 6h
-    # per-job ceiling, which never binds while this timeout is smaller.
-    timeout-minutes: 120
+    # No cap on model steps, so let the job run: 350 minutes sits under
+    # GitHub's 6h per-job ceiling while leaving room for long tasks.
+    timeout-minutes: 350
     permissions:
       contents: write
     steps:
