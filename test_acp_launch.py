@@ -75,17 +75,16 @@ class MaterializeTest(unittest.TestCase):
             self.assertEqual(handle.read(), b"hello notes")
 
         blocks = message["params"]["prompt"]
+        self.assertEqual([b["type"] for b in blocks], ["text", "text", "image"])
         self.assertEqual(blocks[0], {"type": "text", "text": "look at these"})
-        self.assertEqual(blocks[1]["type"], "text")
         notes = blocks[1]["text"]
-        self.assertIn(os.path.join(self.directory, "shot-1.png"), notes)
-        self.assertIn(os.path.join(self.directory, "report.pdf"), notes)
+        for name in ("shot-1.png", "report.pdf", "notes.txt"):
+            self.assertIn(os.path.join(self.directory, name), notes)
         self.assertIn("write a small reader", notes)
         self.assertEqual(blocks[2]["type"], "image", "images stay readable by the model")
         self.assertEqual(blocks[2]["_meta"]["fileName"], "shot 1.png")
-        self.assertEqual([b["type"] for b in blocks[3:]], ["text", "text"])
         self.assertNotIn("blob", json.dumps(blocks))
-        self.assertNotIn("data", json.dumps(blocks[3]))
+        self.assertNotIn("resource", json.dumps(blocks))
 
     def test_follow_up_keeps_both_files(self):
         first = attachment_prompt()

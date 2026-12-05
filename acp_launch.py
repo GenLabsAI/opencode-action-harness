@@ -94,7 +94,10 @@ def materialize(message: dict, directory: str) -> list[str]:
         path, note, keep_block = item
         written.append(path)
         notes.append(note)
-        kept.append(block if keep_block else {"type": "text", "text": note})
+        if keep_block:
+            # Media stays in the prompt so the model still sees it; the
+            # note for it travels in the single notes block below.
+            kept.append(block)
 
     if not written:
         return []
