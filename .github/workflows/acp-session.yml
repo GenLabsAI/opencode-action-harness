@@ -96,10 +96,19 @@ jobs:
           ACP_IDLE_S: "1200"
           ACP_IDLE_KEEPALIVE_S: "15"
           ACP_STATE_DIR: /tmp/cloud-agent-state
+          ACP_ATTACHMENTS_DIR: ${{ github.workspace }}/attachments
           GH_TOKEN: ${{ github.token }}
           DECA_AGENT_STATE_PASSWORD: ${{ secrets.DECA_AGENT_STATE_PASSWORD }}
         run: |
-          python "$HARNESS_DIR/acp_bridge.py" "${{ github.event.inputs.relay_url }}"
+          # acp_launch.py writes each prompt's attachment blocks into
+          # $ACP_ATTACHMENTS_DIR before handing the frame to the sealed
+          # bridge, so files are on disk for every turn, follow-ups included.
+          mkdir -p "$ACP_ATTACHMENTS_DIR"
+          if [ -f "$GITHUB_WORKSPACE/acp_launch.py" ]; then
+            python "$GITHUB_WORKSPACE/acp_launch.py" "$HARNESS_DIR/acp_bridge.py" "${{ github.event.inputs.relay_url }}"
+          else
+            python "$HARNESS_DIR/acp_bridge.py" "${{ github.event.inputs.relay_url }}"
+          fi
 
       - name: Save agent state
         if: always()
