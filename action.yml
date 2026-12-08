@@ -22,7 +22,7 @@ inputs:
   model:
     required: false
     description: "Model to use"
-    default: "deca-2.5-ultra"
+    default: "deca-2.6-mini"
   github_pat:
     required: false
     description: "Encrypted GitHub PAT"

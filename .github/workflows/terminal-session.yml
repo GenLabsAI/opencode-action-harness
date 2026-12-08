@@ -69,7 +69,7 @@ jobs:
                 "baseUrl": "${{ github.event.inputs.api_base_url }}/deca/v1"
               }
             },
-            "model": "deca/deca-2.5-ultra"
+            "model": "deca/deca-2.6-mini"
           }
           EOF
 
