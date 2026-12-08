@@ -1,0 +1,45 @@
+# The ACP handshake must be answered before the environment is prepared.
+#
+# Star's `initialize` deadline starts as soon as the runner connects, so a
+# bridge that runs `.agents/setup` (a clone, an install, a push credential
+# being exercised) before replying makes a cold cloud session look like a
+# runner that never became ready. test_acp_handshake.py proves the reply
+# comes first while the setup still runs.
+#
+# The bridge itself ships sealed, so the test runs against the unsealed
+# payload, exactly what the acp-session job runs.
+name: "ACP handshake test"
+
+permissions:
+  contents: read
+
+on:
+  workflow_dispatch:
+
+jobs:
+  handshake:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout harness
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install test dependencies
+        run: pip install websockets
+
+      - name: Unseal harness payload
+        env:
+          SEAL_KEY: ${{ secrets.SEAL_KEY }}
+        run: |
+          python3 -m pip install --quiet cryptography
+          mkdir -p "$HOME/harness"
+          python3 seal/seal.py unseal --in sealed/payload.tar.seal --out "$HOME/harness"
+          echo "HARNESS_DIR=$HOME/harness" >> $GITHUB_ENV
+
+      - name: Handshake answers before setup
+        run: python test_acp_handshake.py
