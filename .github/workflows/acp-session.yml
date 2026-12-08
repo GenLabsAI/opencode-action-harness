@@ -62,6 +62,16 @@ jobs:
       - name: Install bridge dependencies
         run: pip install websockets requests
 
+      # The cloud agent's `browser` tool drives agent-browser, so the CLI (and
+      # the Chrome it launches) has to be on this runner's PATH before the
+      # bridge registers the tool. Same binary Star's local tool runs, so refs
+      # and screenshots behave the same in both places.
+      - name: Install the browser tool
+        run: |
+          npm install -g agent-browser@0.45.0
+          agent-browser install --with-deps
+          agent-browser --version
+
       - name: Restore agent state
         env:
           GH_TOKEN: ${{ github.token }}

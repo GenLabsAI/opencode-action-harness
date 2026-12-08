@@ -19,6 +19,13 @@ RUN apt-get update \
     && mkdir -p /agent/workspace /agent/home \
     && rm -rf /var/lib/apt/lists/*
 
+# The agent's browser tool runs `agent-browser`, and this CLI ships the
+# browser it drives. Installing it here means a container job has the tool
+# the sealed bridge registers, instead of a tool that fails to launch.
+RUN npm install -g agent-browser@0.45.0 \
+    && agent-browser install --with-deps \
+    && agent-browser --version
+
 COPY runner.py /agent/harness/runner.py
 COPY git-askpass.sh /agent/harness/git-askpass.sh
 RUN chmod +x /agent/harness/git-askpass.sh \
