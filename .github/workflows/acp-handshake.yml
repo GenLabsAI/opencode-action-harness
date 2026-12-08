@@ -15,6 +15,9 @@ permissions:
 
 on:
   workflow_dispatch:
+  push:
+    branches:
+      - "fix/**"
 
 jobs:
   handshake:
