@@ -24,7 +24,7 @@ on:
         description: "WSS URL of the relay server (runner endpoint)"
       session_token:
         required: false
-        description: "One-time runner auth token (reserved, relay does not check it yet)"
+        description: "One-time runner auth token (sent as Authorization: Bearer on the runner socket)"
         default: ""
       state_key:
         required: false
@@ -32,7 +32,7 @@ on:
         default: ""
       deca_api_key:
         required: false
-        description: "Scoped Deca API key (reserved; the ACP bridge takes model config over the relay instead)"
+        description: "Scoped Deca API key (publishes and revokes previews for dev-server ports)"
         default: ""
       api_base_url:
         required: false
@@ -107,6 +107,8 @@ jobs:
           ACP_IDLE_KEEPALIVE_S: "15"
           ACP_STATE_DIR: /tmp/cloud-agent-state
           ACP_ATTACHMENTS_DIR: ${{ github.workspace }}/attachments
+          ACP_SESSION_TOKEN: ${{ github.event.inputs.session_token }}
+          DECA_API_KEY: ${{ github.event.inputs.deca_api_key }}
           GH_TOKEN: ${{ github.token }}
           DECA_AGENT_STATE_PASSWORD: ${{ secrets.DECA_AGENT_STATE_PASSWORD }}
         run: |
