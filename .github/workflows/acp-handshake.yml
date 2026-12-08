@@ -45,4 +45,9 @@ jobs:
           echo "HARNESS_DIR=$HOME/harness" >> $GITHUB_ENV
 
       - name: Handshake answers before setup
+        # PROBE_GIT_TOKEN is this job's own token: the real-clone case uses
+        # it exactly as a cloud session uses the credential Star hands the
+        # runner. It is never printed or written to disk by the test.
+        env:
+          PROBE_GIT_TOKEN: ${{ github.token }}
         run: python test_acp_handshake.py

@@ -43,6 +43,21 @@ SETUP_SCRIPT = "\n".join([
     "",
 ])
 
+# The production shape: a real clone of a repository, authenticated with a
+# real GitHub token. This is the work a credentialed cloud session does
+# before its first turn, and it is what used to delay `initialize`.
+REAL_SETUP_SCRIPT = "\n".join([
+    "#!/bin/sh",
+    "set -eu",
+    'repo_dir="${ACP_WORKSPACE}/star"',
+    'if [ ! -d "$repo_dir/.git" ]; then',
+    '  mkdir -p "$(dirname "$repo_dir")"',
+    '  git clone --quiet https://github.com/GenLabsAI/star "$repo_dir"',
+    "fi",
+    'echo "setup: ready at $repo_dir"',
+    "",
+])
+
 # A credential in the init frame is what makes the setup real work: it is
 # what the clone and the push authenticate with.
 DUMMY_TOKEN = "ghp_dummyhandshaketoken000000000000000000"
@@ -100,11 +115,11 @@ class HandshakeTest(unittest.TestCase):
         os.makedirs(self.workspace, exist_ok=True)
         os.makedirs(self.state, exist_ok=True)
 
-    def run_handshake(self, git_token: str):
+    def run_handshake(self, git_token: str, setup_script: str = SETUP_SCRIPT):
         """Return (initialize_s, session_new_s, setup_seconds, setup_seen)."""
-        return asyncio.run(self._run_handshake(git_token))
+        return asyncio.run(self._run_handshake(git_token, setup_script))
 
-    async def _run_handshake(self, git_token: str):
+    async def _run_handshake(self, git_token: str, setup_script: str):
         relay = Relay()
         await relay.start()
         env = dict(os.environ)
@@ -156,7 +171,7 @@ class HandshakeTest(unittest.TestCase):
                     "api_key": "k",
                     "git_token": git_token,
                     "resume_key": "handshake",
-                    "setup_script": SETUP_SCRIPT,
+                    "setup_script": setup_script,
                     "setup_hash": "h",
                     "resume_script": "",
                 }))
@@ -192,8 +207,10 @@ class HandshakeTest(unittest.TestCase):
                 await bridge.wait()
             await relay.stop()
 
-    def check(self, git_token: str, label: str):
-        initialize_s, session_new_s, setup_s, setup_seen = self.run_handshake(git_token)
+    def check(self, git_token: str, label: str, setup_script: str = SETUP_SCRIPT,
+              minimum_setup_s: float = HANDSHAKE_BUDGET_S):
+        initialize_s, session_new_s, setup_s, setup_seen = self.run_handshake(
+            git_token, setup_script)
         self.assertIsNotNone(initialize_s, label + ": initialize was never answered")
         self.assertLess(
             initialize_s, HANDSHAKE_BUDGET_S,
@@ -207,7 +224,7 @@ class HandshakeTest(unittest.TestCase):
         )
         self.assertTrue(setup_seen, label + ": setup never ran")
         self.assertGreater(
-            setup_s or 0, HANDSHAKE_BUDGET_S,
+            setup_s or 0, minimum_setup_s,
             f"{label}: setup finished in {setup_s}s, so the test proves nothing",
         )
 
@@ -216,6 +233,18 @@ class HandshakeTest(unittest.TestCase):
 
     def test_handshake_is_answered_before_setup_with_a_credential(self):
         self.check(DUMMY_TOKEN, "with credential")
+
+    def test_handshake_is_answered_before_a_real_authenticated_clone(self):
+        """The production shape: real clone, real credential.
+
+        PROBE_GIT_TOKEN is the workflow's own GitHub token (set by
+        .github/workflows/acp-handshake.yml), so the clone is the same
+        authenticated work a cloud session does before its first turn.
+        """
+        token = os.environ.get("PROBE_GIT_TOKEN", "")
+        if not token:
+            raise unittest.SkipTest("set PROBE_GIT_TOKEN to run the real-clone case")
+        self.check(token, "real clone", REAL_SETUP_SCRIPT, minimum_setup_s=1.0)
 
 
 
