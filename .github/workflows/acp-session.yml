@@ -109,6 +109,10 @@ jobs:
           ACP_ATTACHMENTS_DIR: ${{ github.workspace }}/attachments
           ACP_SESSION_TOKEN: ${{ github.event.inputs.session_token }}
           DECA_API_KEY: ${{ github.event.inputs.deca_api_key }}
+          # Previews belong to the chat thread the user sees, not to this
+          # runner session, so the publisher files them under the chat id the
+          # dispatcher passes as state_key. Empty falls back to the relay id.
+          DECA_AGENT_CHAT_SESSION_ID: ${{ github.event.inputs.state_key }}
           GH_TOKEN: ${{ github.token }}
           DECA_AGENT_STATE_PASSWORD: ${{ secrets.DECA_AGENT_STATE_PASSWORD }}
         run: |
