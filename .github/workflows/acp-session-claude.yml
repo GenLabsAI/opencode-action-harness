@@ -1,0 +1,117 @@
+# Deca ACP Session — Claude Code harness.
+#
+# Same relay pairing, auth, state stash and cleanup as acp-session.yml, but
+# the agent is the Claude Code harness (through @agentclientprotocol/
+# claude-agent-acp) instead of the sealed cloud bridge. Dispatched only for
+# turns that ask for it; acp_claude.py fails loudly if acp_init does not say
+# {"harness": "claude-code"} or if no Claude credential is present.
+name: "Deca ACP Session (Claude Code)"
+
+permissions:
+  contents: write
+
+on:
+  workflow_dispatch:
+    inputs:
+      session_id:
+        required: true
+        description: "Relay session ID (pairs with the browser viewer)"
+      relay_url:
+        required: true
+        description: "WSS URL of the relay server (runner endpoint)"
+      session_token:
+        required: false
+        description: "One-time runner auth token"
+        default: ""
+      state_key:
+        required: false
+        description: "Stable key for the agent state stash"
+        default: ""
+      deca_api_key:
+        required: false
+        description: "Scoped Deca API key"
+        default: ""
+      api_base_url:
+        required: false
+        description: "Deca API base URL (reserved)"
+        default: ""
+
+jobs:
+  run-claude-code:
+    runs-on: ubuntu-latest
+    concurrency:
+      group: deca-acp-claude-${{ github.event.inputs.session_id }}
+      cancel-in-progress: true
+    timeout-minutes: 350
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout harness
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Set up Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+
+      - name: Install runner dependencies
+        run: pip install websockets
+
+      - name: Restore agent state
+        env:
+          GH_TOKEN: ${{ github.token }}
+          DECA_AGENT_STATE_PASSWORD: ${{ secrets.DECA_AGENT_STATE_PASSWORD }}
+        run: |
+          STATE_KEY="${{ inputs.state_key }}"
+          if [ -z "$STATE_KEY" ]; then STATE_KEY="${{ inputs.session_id }}"; fi
+          ID=$(printf '%s' "$STATE_KEY" | sha256sum | cut -c1-32)
+          mkdir -p /tmp/cloud-agent-state
+          if [ -n "$DECA_AGENT_STATE_PASSWORD" ] && gh release download "agent-state-$ID" \
+              --pattern agent-state.json.enc --dir /tmp/cloud-agent-state --clobber 2>/dev/null; then
+            openssl enc -d -aes-256-cbc -pbkdf2 -salt \
+              -in /tmp/cloud-agent-state/agent-state.json.enc \
+              -out "/tmp/cloud-agent-state/agent-state-$ID.json" \
+              -pass env:DECA_AGENT_STATE_PASSWORD
+            echo "Restored agent state for $ID"
+          else
+            echo "No saved agent state (or no password); starting fresh."
+          fi
+
+      - name: Run the Claude Code harness
+        env:
+          ACP_IDLE_S: "1200"
+          ACP_STATE_DIR: /tmp/cloud-agent-state
+          ACP_ATTACHMENTS_DIR: ${{ github.workspace }}/attachments
+          ACP_SESSION_TOKEN: ${{ github.event.inputs.session_token }}
+          DECA_API_KEY: ${{ github.event.inputs.deca_api_key }}
+          DECA_AGENT_CHAT_SESSION_ID: ${{ github.event.inputs.state_key }}
+          GH_TOKEN: ${{ github.token }}
+          DECA_AGENT_STATE_PASSWORD: ${{ secrets.DECA_AGENT_STATE_PASSWORD }}
+        run: |
+          mkdir -p "$ACP_ATTACHMENTS_DIR"
+          python "$GITHUB_WORKSPACE/acp_claude.py" "${{ github.event.inputs.relay_url }}"
+
+      - name: Save agent state
+        if: always()
+        env:
+          GH_TOKEN: ${{ github.token }}
+          DECA_AGENT_STATE_PASSWORD: ${{ secrets.DECA_AGENT_STATE_PASSWORD }}
+        run: |
+          STATE_KEY="${{ inputs.state_key }}"
+          if [ -z "$STATE_KEY" ]; then STATE_KEY="${{ inputs.session_id }}"; fi
+          ID=$(printf '%s' "$STATE_KEY" | sha256sum | cut -c1-32)
+          STATE_FILE="/tmp/cloud-agent-state/agent-state-$ID.json"
+          if [ -z "$DECA_AGENT_STATE_PASSWORD" ] || [ ! -f "$STATE_FILE" ]; then
+            echo "Nothing to stash."
+            exit 0
+          fi
+          openssl enc -aes-256-cbc -pbkdf2 -salt -in "$STATE_FILE" \
+            -out /tmp/agent-state.json.enc -pass env:DECA_AGENT_STATE_PASSWORD
+          gh release delete "agent-state-$ID" --yes 2>/dev/null || true
+          gh release create "agent-state-$ID" /tmp/agent-state.json.enc \
+            --title "agent-state-$ID" --notes "Encrypted Deca ACP agent state" --latest=false
