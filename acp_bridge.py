@@ -40,11 +40,46 @@ def redact(obj, secret: str | None):
     return json.loads(text.replace(secret, "***REDACTED***"))
 
 
-def call_model_sync(model: str, base_url: str, api_key: str, prompt: str) -> str:
+def usage_from_openai(data: dict) -> dict | None:
+    """ACP usage from one OpenAI-compatible usage block.
+
+    ACP counts fresh input, cache reads and cache writes in separate
+    buckets, so the gateway's cached tokens are subtracted from
+    inputTokens. The gateway reports no cache-write count, so
+    cachedWriteTokens is left out instead of guessed. Returns None when
+    the block carries no token counts at all.
+    """
+    usage = data.get("usage") or {}
+    prompt = usage.get("prompt_tokens")
+    completion = usage.get("completion_tokens")
+    if prompt is None and completion is None:
+        return None
+    prompt = int(prompt or 0)
+    completion = int(completion or 0)
+    details = usage.get("prompt_tokens_details") or {}
+    cached = int(details.get("cached_tokens") or 0)
+    result = {
+        "inputTokens": max(0, prompt - cached),
+        "outputTokens": completion,
+        "totalTokens": prompt + completion,
+    }
+    if cached:
+        result["cachedReadTokens"] = cached
+    return result
+
+
+def call_model_sync(model: str, base_url: str, api_key: str,
+                    prompt: str) -> tuple[str, dict | None]:
     """Blocking OpenAI-compatible chat call. Runs in a worker thread so
-    the relay loop can keep sending keepalives while inference runs."""
+    the relay loop can keep sending keepalives while inference runs.
+
+    The reply is read as a stream with include_usage, so the gateway puts
+    token counts on the stream. The Deca gateway sends the usage chunk
+    before its last content chunk, so every chunk is read until [DONE] and
+    the text is joined. Returns the reply text and the ACP usage block, or
+    None when the gateway reported no usage."""
     if not (requests and model and base_url and api_key):
-        return "CLOUD-ACP-OK (canned: no model configured)"
+        return "CLOUD-ACP-OK (canned: no model configured)", None
     try:
         resp = requests.post(
             base_url.rstrip("/") + "/chat/completions",
@@ -54,22 +89,66 @@ def call_model_sync(model: str, base_url: str, api_key: str, prompt: str) -> str
                 "messages": [{"role": "user", "content": prompt}],
                 "max_tokens": 256,
                 "temperature": 0,
+                "stream": True,
+                "stream_options": {"include_usage": True},
             },
             timeout=120,
+            stream=True,
         )
         resp.raise_for_status()
-        data = resp.json()
-        text = (data["choices"][0]["message"].get("content") or "").strip()
+        parts: list[str] = []
+        usage = None
+        for line in resp.iter_lines(decode_unicode=True):
+            if not line:
+                continue
+            line = line.strip()
+            if not line.startswith("data:"):
+                continue
+            payload = line[len("data:"):].strip()
+            if payload == "[DONE]":
+                break
+            try:
+                chunk = json.loads(payload)
+            except ValueError:
+                continue
+            if chunk.get("usage"):
+                usage = usage_from_openai(chunk) or usage
+            for choice in chunk.get("choices") or []:
+                content = (choice.get("delta") or {}).get("content")
+                if content:
+                    parts.append(content)
+        text = "".join(parts).strip()
         if text:
-            return text
-        return "CLOUD-ACP-OK (empty model reply)"
+            return text, usage
+        return "CLOUD-ACP-OK (empty model reply)", usage
     except Exception as e:
+        # A gateway that rejects stream_options still gets one plain call,
+        # whose body carries the same usage block.
+        try:
+            resp = requests.post(
+                base_url.rstrip("/") + "/chat/completions",
+                headers={"Authorization": f"Bearer {api_key}"},
+                json={
+                    "model": model,
+                    "messages": [{"role": "user", "content": prompt}],
+                    "max_tokens": 256,
+                    "temperature": 0,
+                },
+                timeout=120,
+            )
+            resp.raise_for_status()
+            data = resp.json()
+            text = (data["choices"][0]["message"].get("content") or "").strip()
+            if text:
+                return text, usage_from_openai(data)
+        except Exception:
+            pass
         print(f"bridge: model call failed: {type(e).__name__}; using canned reply", flush=True)
-        return "CLOUD-ACP-OK (fallback: model unreachable)"
+        return "CLOUD-ACP-OK (fallback: model unreachable)", None
 
 
 async def call_model(model: str, base_url: str, api_key: str, prompt: str,
-                     keepalive=None) -> str:
+                     keepalive=None) -> tuple[str, dict | None]:
     """Call the model in a thread, invoking keepalive() every few seconds.
 
     The relay path closes an idle browser connection within seconds, so
@@ -153,7 +232,7 @@ async def main(url: str):
                                           "update": {"sessionUpdate": "agent_message_chunk",
                                                     "content": {"type": "text", "text": ""}}}},
                                quiet=True)
-                text = await call_model(model, base_url, secret, prompt, keepalive=_keepalive)
+                text, usage = await call_model(model, base_url, secret, prompt, keepalive=_keepalive)
                 halves = [text[: len(text) // 2], text[len(text) // 2:]] or [text]
                 for part in halves:
                     if part:
@@ -161,7 +240,12 @@ async def main(url: str):
                                     "params": {"sessionId": agent_session,
                                                "update": {"sessionUpdate": "agent_message_chunk",
                                                           "content": {"type": "text", "text": part}}}})
-                await send({"jsonrpc": "2.0", "id": mid, "result": {"stopReason": "end_turn"}})
+                result = {"stopReason": "end_turn"}
+                # No usage when the gateway reported none: star must not
+                # price a guessed number.
+                if usage:
+                    result["usage"] = usage
+                await send({"jsonrpc": "2.0", "id": mid, "result": result})
                 await ws.send(bytes([MSG_EXIT, 0]))
                 # Grace period: the relay tears down the browser side when
                 # the runner goes away, so linger to let Star drain every
