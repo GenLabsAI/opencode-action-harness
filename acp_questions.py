@@ -22,6 +22,7 @@ the tool returns that to the model instead of hanging the run forever.
 
 from __future__ import annotations
 
+import asyncio
 import copy
 import json
 import os
@@ -239,6 +240,10 @@ class QuestionChannel:
     def send_json(self, payload):
         self.note_outgoing(payload)
         data = json.dumps(payload, ensure_ascii=False)
+        threadsafe = getattr(self.ws, "send_threadsafe", None)
+        if threadsafe is not None:
+            threadsafe(data)
+            return None
         result = self.ws.send(data)
         if hasattr(result, "__await__"):
             return result
@@ -337,6 +342,24 @@ class AsyncConnectionProxy:
     def __init__(self, ws, channel=None):
         self._ws = ws
         self.channel = channel or QuestionChannel(ws)
+        self.channel.ws = self
+        try:
+            self._loop = asyncio.get_running_loop()
+        except RuntimeError:
+            self._loop = None
+        self._thread_id = threading.get_ident()
+        if current_channel() is None:
+            _set_channel(self.channel)
+
+    def send_threadsafe(self, data):
+        """Send from a worker thread (the model tool loop) onto the event loop."""
+        loop = self._loop
+        if loop is None or loop.is_closed():
+            raise RuntimeError("async websocket loop is not running")
+        if threading.get_ident() == self._thread_id:
+            raise RuntimeError("ask cannot block on the event loop thread")
+        future = asyncio.run_coroutine_threadsafe(self._ws.send(data), loop)
+        return future.result(timeout=10)
 
     async def send(self, data, *args, **kwargs):
         self.channel.note_outgoing(data)
