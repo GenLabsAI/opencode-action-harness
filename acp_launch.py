@@ -33,6 +33,8 @@ import runpy
 import sys
 from urllib.parse import unquote
 
+import acp_questions
+
 # Directory override, so the workflow decides where files land.
 DIR_ENV = "ACP_ATTACHMENTS_DIR"
 
@@ -215,6 +217,8 @@ def main(argv=None) -> None:
     directory = os.environ.get(DIR_ENV) or os.path.join(os.getcwd(), "attachments")
     install(directory)
     print(f"acp attachments: folder {directory}", file=sys.stderr, flush=True)
+    acp_questions.install()
+    print("acp questions: ask tool hook installed", file=sys.stderr, flush=True)
     sys.path.insert(0, os.path.dirname(bridge))
     sys.argv = [bridge, relay_url]
     runpy.run_path(bridge, run_name="__main__")
