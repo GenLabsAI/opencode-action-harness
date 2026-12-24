@@ -297,7 +297,7 @@ BWRAP=(
   "$BWRAP_BIN"
   --die-with-parent
   --new-session
-  --unshare-pid --unshare-ipc --unshare-uts --unshare-cgroup-try
+  --unshare-user --unshare-pid --unshare-ipc --unshare-uts --unshare-cgroup-try
   --share-net
   --uid "$AGENT_UID" --gid "$AGENT_GID"
   --cap-drop ALL
