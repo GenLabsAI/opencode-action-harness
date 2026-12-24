@@ -35,6 +35,10 @@ on:
         required: false
         description: "Deca API base URL (reserved)"
         default: ""
+      allowed_hosts:
+        required: false
+        description: "Comma-separated hosts the runner may reach on TCP 443 (Deca API host is always allowed)"
+        default: "api.genlabs.dev,api.anthropic.com,registry.npmjs.org,github.com"
 
 jobs:
   run-claude-code:
@@ -62,6 +66,11 @@ jobs:
       - name: Install runner dependencies
         run: pip install websockets
 
+      - name: Install sandbox tools
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends bubblewrap iptables e2fsprogs
+
       - name: Restore agent state
         env:
           GH_TOKEN: ${{ github.token }}
@@ -84,17 +93,23 @@ jobs:
 
       - name: Run the Claude Code harness
         env:
+          DECA_SESSION_ID: ${{ github.event.inputs.session_id }}
+          ACP_RELAY_URL: ${{ github.event.inputs.relay_url }}
+          DECA_API_BASE_URL: ${{ github.event.inputs.api_base_url }}
+          HARNESS_SRC: ${{ runner.temp }}/deca-harness
+          WORKSPACE_SRC: ${{ github.workspace }}
+          SANDBOX_ALLOWED_HOSTS: ${{ github.event.inputs.allowed_hosts }}
+          SANDBOX_MODE: claude
           ACP_IDLE_S: "1200"
           ACP_STATE_DIR: /tmp/cloud-agent-state
-          ACP_ATTACHMENTS_DIR: ${{ github.workspace }}/attachments
           ACP_SESSION_TOKEN: ${{ github.event.inputs.session_token }}
           DECA_API_KEY: ${{ github.event.inputs.deca_api_key }}
           DECA_AGENT_CHAT_SESSION_ID: ${{ github.event.inputs.state_key }}
           GH_TOKEN: ${{ github.token }}
           DECA_AGENT_STATE_PASSWORD: ${{ secrets.DECA_AGENT_STATE_PASSWORD }}
         run: |
-          mkdir -p "$ACP_ATTACHMENTS_DIR"
-          python "$GITHUB_WORKSPACE/acp_claude.py" "${{ github.event.inputs.relay_url }}"
+          mkdir -p "$HARNESS_SRC"
+          bash "$GITHUB_WORKSPACE/sandbox_run.sh"
 
       - name: Save agent state
         if: always()
