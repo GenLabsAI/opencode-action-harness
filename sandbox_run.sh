@@ -316,7 +316,6 @@ BWRAP=(
   --dir "/home/${AGENT_USER}/state"
   --bind "$WORK_DIR" "/home/${AGENT_USER}/work"
   --bind "${AGENT_HOME}/state" "/home/${AGENT_USER}/state"
-  --ro-bind "${AGENT_HOME}/harness" /opt/deca-harness
 )
 bind_ro_if_exists() {
   if [ -e "$1" ]; then
@@ -329,6 +328,8 @@ for path in /usr /bin /lib /lib64 /sbin /usr/local /opt \
   /etc/localtime /etc/mime.types; do
   bind_ro_if_exists "$path"
 done
+# Mount the unsealed harness after /opt, or the /opt bind would cover it.
+BWRAP+=( --ro-bind "${AGENT_HOME}/harness" /opt/deca-harness )
 
 RUNNER_PATH="$PATH"
 printf -v INNER_SCRIPT '%s' "set -a; . /run/deca/env; set +a; exec \"\$PYTHON_BIN\" /home/${AGENT_USER}/work/log_shroud.py -- \"\$@\""
@@ -342,7 +343,6 @@ run_limited() {
       -p "MemorySwapMax=0" \
       -p "CPUQuota=${SANDBOX_CPU_QUOTA}" \
       -p "TasksMax=${SANDBOX_PIDS}" \
-      -p "LimitNOFILE=1024" \
       -- "${BWRAP[@]}"
   else
     local fsize=$(( SANDBOX_DISK_MB * 1024 * 1024 ))
