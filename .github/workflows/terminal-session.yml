@@ -43,6 +43,9 @@ jobs:
       - name: Checkout harness
         uses: actions/checkout@v4
 
+      - name: Mask runner credentials
+        run: python3 "$GITHUB_WORKSPACE/mask_runner_secrets.py"
+
       - name: Set up Python
         uses: actions/setup-python@v5
         with:
@@ -59,13 +62,15 @@ jobs:
           pip install websockets aiohttp
 
       - name: Write crush config
+        env:
+          DECA_API_KEY: ${{ github.event.inputs.deca_api_key || secrets.DECA_API_KEY }}
         run: |
           mkdir -p ~/.config/crush
-          cat > ~/.config/crush/crush.json <<'EOF'
+          cat > ~/.config/crush/crush.json <<EOF
           {
             "providers": {
               "deca": {
-                "apiKey": "${{ github.event.inputs.deca_api_key }}",
+                "apiKey": "${DECA_API_KEY}",
                 "baseUrl": "${{ github.event.inputs.api_base_url }}/deca/v1"
               }
             },
@@ -109,8 +114,9 @@ jobs:
         if: ${{ github.event.inputs.github_pat != '' }}
         env:
           DECA_AGENT_STATE_PASSWORD: ${{ secrets.DECA_AGENT_STATE_PASSWORD }}
+          ENCRYPTED_GITHUB_PAT: ${{ github.event.inputs.github_pat }}
         run: |
-          DECRYPTED=$(echo "${{ github.event.inputs.github_pat }}" | \
+          DECRYPTED=$(printf '%s' "$ENCRYPTED_GITHUB_PAT" | \
             openssl enc -d -aes-256-cbc -pbkdf2 -a -salt -md sha256 \
             -pass env:DECA_AGENT_STATE_PASSWORD)
           echo "GH_TOKEN=${DECRYPTED}" >> $GITHUB_ENV
@@ -127,14 +133,15 @@ jobs:
 
       - name: Run PTY bridge
         env:
-          DECA_API_KEY: ${{ github.event.inputs.deca_api_key }}
+          DECA_API_KEY: ${{ github.event.inputs.deca_api_key || secrets.DECA_API_KEY }}
+          ACP_SESSION_TOKEN: ${{ github.event.inputs.session_token }}
           TERM: xterm-256color
         run: |
           python "$HARNESS_DIR/terminal_runner.py" \
             --relay-url "${{ github.event.inputs.relay_url }}" \
-            --session-token "${{ github.event.inputs.session_token }}" \
+            --session-token "$ACP_SESSION_TOKEN" \
             --api-base-url "${{ github.event.inputs.api_base_url }}" \
-            --deca-api-key "${{ github.event.inputs.deca_api_key }}" \
+            --deca-api-key "$DECA_API_KEY" \
             --session-id "${{ github.event.inputs.session_id }}" \
             --command "${{ github.event.inputs.command }}"
 

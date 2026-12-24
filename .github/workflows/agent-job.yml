@@ -45,6 +45,9 @@ jobs:
           path: '.deca-harness'
           # This allows us to use the action defined in the repo locally
 
+      - name: Mask runner credentials
+        run: python3 "$GITHUB_WORKSPACE/.deca-harness/mask_runner_secrets.py"
+
       - name: Run agent harness
         uses: ./.deca-harness
         with:
@@ -53,7 +56,7 @@ jobs:
           task: ${{ github.event.inputs.task }}
           api_base_url: ${{ github.event.inputs.api_base_url }}
           worker_token: ${{ secrets.DECA_AGENT_WORKER_TOKEN }}
-          deca_api_key: ${{ github.event.inputs.deca_api_key }}
+          deca_api_key: ${{ github.event.inputs.deca_api_key || secrets.DECA_API_KEY }}
           model: ${{ github.event.inputs.model }}
           github_pat: ${{ github.event.inputs.github_pat }}
           seal_key: ${{ secrets.SEAL_KEY }}

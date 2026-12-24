@@ -53,6 +53,9 @@ jobs:
       - name: Checkout harness
         uses: actions/checkout@v4
 
+      - name: Mask runner credentials
+        run: python3 "$GITHUB_WORKSPACE/mask_runner_secrets.py"
+
       - name: Set up Python
         uses: actions/setup-python@v5
         with:
@@ -103,7 +106,7 @@ jobs:
           ACP_IDLE_S: "1200"
           ACP_STATE_DIR: /tmp/cloud-agent-state
           ACP_SESSION_TOKEN: ${{ github.event.inputs.session_token }}
-          DECA_API_KEY: ${{ github.event.inputs.deca_api_key }}
+          DECA_API_KEY: ${{ github.event.inputs.deca_api_key || secrets.DECA_API_KEY }}
           DECA_AGENT_CHAT_SESSION_ID: ${{ github.event.inputs.state_key }}
           GH_TOKEN: ${{ github.token }}
           DECA_AGENT_STATE_PASSWORD: ${{ secrets.DECA_AGENT_STATE_PASSWORD }}
