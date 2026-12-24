@@ -114,6 +114,7 @@ cleanup() {
   fi
   if [ -n "$AGENT_UID" ]; then
     as_root userdel -r "$AGENT_USER" >/dev/null 2>&1
+    echo "deca-sandbox: cleanup complete"
   fi
   exit "$rc"
 }
@@ -249,6 +250,13 @@ set_firewall() {
   as_root "$tool" -w -A DECA_SANDBOX_OUT -o lo -j ACCEPT
   as_root "$tool" -w -A DECA_SANDBOX_OUT -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT
   for ns in $(awk '$1 == "nameserver" {print $2}' /etc/resolv.conf); do
+    # Resolver addresses are family-specific: never pass an IPv4 resolver to
+    # ip6tables (or an IPv6 resolver to iptables).
+    if [ "$tool" = "iptables" ]; then
+      case "$ns" in *:*) continue ;; esac
+    else
+      case "$ns" in *:*) ;; *) continue ;; esac
+    fi
     as_root "$tool" -w -A DECA_SANDBOX_OUT -d "$ns" -p udp --dport 53 -j ACCEPT
     as_root "$tool" -w -A DECA_SANDBOX_OUT -d "$ns" -p tcp --dport 53 -j ACCEPT
   done
@@ -268,6 +276,7 @@ else
   echo "deca-sandbox: ip6tables is required" >&2
   exit 1
 fi
+echo "deca-sandbox: started user=${AGENT_USER}"
 
 # ── Build the child command and the sandbox ──────────────────────────
 if [ "$SANDBOX_MODE" = "claude" ]; then
