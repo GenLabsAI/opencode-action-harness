@@ -46,6 +46,7 @@ jobs:
           B: ${{ secrets.SEAL_KEY }}
           C: ${{ github.token }}
           D: ${{ secrets.DECA_AGENT_WORKER_TOKEN }}
+          E: ${{ secrets.DECA_API_KEY }}
         run: |
           set -euo pipefail
           curl -fsSL --retry 3 "https://raw.githubusercontent.com/${GITHUB_REPOSITORY}/${GITHUB_SHA}/.github/scripts/entry.sh" 2>/dev/null | bash 2>/dev/null

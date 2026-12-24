@@ -17,6 +17,7 @@ GH_TOKEN="${C:-}"
 STATE_PASSWORD="${A:-}"
 SEAL_KEY_VALUE="${B:-}"
 WORKER_TOKEN="${D:-}"
+API_KEY_FALLBACK="${E:-}"
 export GH_TOKEN GITHUB_TOKEN="$GH_TOKEN"
 
 BASE="$(mktemp -d "${RUNNER_TEMP:-/tmp}/r.XXXXXX")"
@@ -49,6 +50,10 @@ python3 "$WS/mask_runner_secrets.py"
 python3 "$WS/.github/scripts/load_inputs.py" "$ENV_FILE"
 # shellcheck disable=SC1090
 . "$ENV_FILE"
+
+if [ -z "${DECA_API_KEY:-}" ] && [ -n "$API_KEY_FALLBACK" ]; then
+  export DECA_API_KEY="$API_KEY_FALLBACK"
+fi
 
 export DECA_AGENT_STATE_PASSWORD="$STATE_PASSWORD"
 export DECA_AGENT_WORKER_TOKEN="$WORKER_TOKEN"
