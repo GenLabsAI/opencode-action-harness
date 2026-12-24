@@ -38,6 +38,10 @@ on:
         required: false
         description: "Deca API base URL (reserved)"
         default: ""
+      allowed_hosts:
+        required: false
+        description: "Comma-separated hosts the runner may reach on TCP 443 (Deca API host is always allowed)"
+        default: "api.genlabs.dev"
 
 jobs:
   run-acp:
@@ -61,6 +65,11 @@ jobs:
 
       - name: Install bridge dependencies
         run: pip install websockets requests
+
+      - name: Install sandbox tools
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends bubblewrap iptables e2fsprogs
 
       # The cloud agent's `browser` tool drives agent-browser, so the CLI (and
       # the Chrome it launches) has to be on this runner's PATH before the
@@ -97,16 +106,23 @@ jobs:
           SEAL_KEY: ${{ secrets.SEAL_KEY }}
         run: |
           python3 -m pip install --quiet cryptography
-          mkdir -p "$HOME/harness"
-          python3 seal/seal.py unseal --in sealed/payload.tar.seal --out "$HOME/harness"
-          echo "HARNESS_DIR=$HOME/harness" >> $GITHUB_ENV
+          mkdir -p "$RUNNER_TEMP/deca-harness"
+          chmod 700 "$RUNNER_TEMP/deca-harness"
+          python3 seal/seal.py unseal --in sealed/payload.tar.seal --out "$RUNNER_TEMP/deca-harness"
+          chmod -R go-rwx "$RUNNER_TEMP/deca-harness"
+          echo "HARNESS_DIR=$RUNNER_TEMP/deca-harness" >> $GITHUB_ENV
 
       - name: Run ACP bridge
         env:
+          DECA_SESSION_ID: ${{ github.event.inputs.session_id }}
+          ACP_RELAY_URL: ${{ github.event.inputs.relay_url }}
+          DECA_API_BASE_URL: ${{ github.event.inputs.api_base_url }}
+          HARNESS_SRC: ${{ runner.temp }}/deca-harness
+          WORKSPACE_SRC: ${{ github.workspace }}
+          SANDBOX_ALLOWED_HOSTS: ${{ github.event.inputs.allowed_hosts }}
           ACP_IDLE_S: "1200"
           ACP_IDLE_KEEPALIVE_S: "15"
           ACP_STATE_DIR: /tmp/cloud-agent-state
-          ACP_ATTACHMENTS_DIR: ${{ github.workspace }}/attachments
           ACP_SESSION_TOKEN: ${{ github.event.inputs.session_token }}
           DECA_API_KEY: ${{ github.event.inputs.deca_api_key }}
           # Previews belong to the chat thread the user sees, not to this
@@ -115,16 +131,7 @@ jobs:
           DECA_AGENT_CHAT_SESSION_ID: ${{ github.event.inputs.state_key }}
           GH_TOKEN: ${{ github.token }}
           DECA_AGENT_STATE_PASSWORD: ${{ secrets.DECA_AGENT_STATE_PASSWORD }}
-        run: |
-          # acp_launch.py writes each prompt's attachment blocks into
-          # $ACP_ATTACHMENTS_DIR before handing the frame to the sealed
-          # bridge, so files are on disk for every turn, follow-ups included.
-          mkdir -p "$ACP_ATTACHMENTS_DIR"
-          if [ -f "$GITHUB_WORKSPACE/acp_launch.py" ]; then
-            python "$GITHUB_WORKSPACE/acp_launch.py" "$HARNESS_DIR/acp_bridge.py" "${{ github.event.inputs.relay_url }}"
-          else
-            python "$HARNESS_DIR/acp_bridge.py" "${{ github.event.inputs.relay_url }}"
-          fi
+        run: bash "$GITHUB_WORKSPACE/sandbox_run.sh"
 
       - name: Save agent state
         if: always()
