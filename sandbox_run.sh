@@ -282,9 +282,9 @@ echo "deca-sandbox: started user=${AGENT_USER}"
 if [ "$SANDBOX_MODE" = "claude" ]; then
   CHILD=( "$PYTHON_BIN" "/home/${AGENT_USER}/work/acp_claude.py" "$ACP_RELAY_URL" )
 elif [ -f "${WORKSPACE_SRC}/acp_launch.py" ]; then
-  CHILD=( "$PYTHON_BIN" "/home/${AGENT_USER}/work/acp_launch.py" /opt/deca-harness/acp_bridge.py "$ACP_RELAY_URL" )
+  CHILD=( "$PYTHON_BIN" "/home/${AGENT_USER}/work/acp_launch.py" /deca-harness/acp_bridge.py "$ACP_RELAY_URL" )
 else
-  CHILD=( "$PYTHON_BIN" /opt/deca-harness/acp_bridge.py "$ACP_RELAY_URL" )
+  CHILD=( "$PYTHON_BIN" /deca-harness/acp_bridge.py "$ACP_RELAY_URL" )
 fi
 
 BWRAP_BIN="$(command -v bwrap || true)"
@@ -327,8 +327,8 @@ for path in /usr /bin /lib /lib64 /sbin /usr/local /opt \
   /etc/localtime /etc/mime.types; do
   bind_ro_if_exists "$path"
 done
-# Mount the unsealed harness after /opt, or the /opt bind would cover it.
-BWRAP+=( --ro-bind "${AGENT_HOME}/harness" /opt/deca-harness )
+# Mount the unsealed harness outside /opt, which is itself a read-only bind.
+BWRAP+=( --ro-bind "${AGENT_HOME}/harness" /deca-harness )
 
 RUNNER_PATH="$PATH"
 printf -v INNER_SCRIPT '%s' "set -a; . /run/deca/env; set +a; exec \"\$PYTHON_BIN\" /home/${AGENT_USER}/work/log_shroud.py -- \"\$@\""
