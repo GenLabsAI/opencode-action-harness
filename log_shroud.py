@@ -45,6 +45,11 @@ def _b64(raw: bytes) -> str:
     return base64.b64encode(raw).decode("ascii")
 
 
+def _opaque_line() -> str:
+    """Return a fixed-format opaque line with no readable content."""
+    return f"{LOG_PREFIX}.{_b64(os.urandom(12))}.{_b64(os.urandom(16))}"
+
+
 class _Sealer:
     """Encrypt each printed chunk under a key that never leaves memory."""
 
@@ -59,7 +64,7 @@ class _Sealer:
     def seal(self, data: bytes) -> str:
         if self._aead is None:
             # Still opaque: random bytes carry no child content.
-            return f"{LOG_PREFIX}.{_b64(os.urandom(12))}.{_b64(os.urandom(16))}"
+            return _opaque_line()
         nonce = os.urandom(12)
         ciphertext = self._aead.encrypt(nonce, data, LOG_PREFIX.encode("ascii"))
         return f"{LOG_PREFIX}.{_b64(nonce)}.{_b64(ciphertext)}"
@@ -143,7 +148,7 @@ class _Uploader:
 
 
 def _safe_print(line: str) -> None:
-    """Only fixed, content-free status lines go to the runner stdout."""
+    """Only opaque, content-free lines go to the runner stdout."""
     try:
         sys.stdout.write(line + "\n")
         sys.stdout.flush()
@@ -161,7 +166,7 @@ def _split_command(argv: list[str]) -> list[str]:
 def run(argv: list[str]) -> int:
     command = _split_command(argv)
     if not command:
-        _safe_print("deca-log: no child command")
+        _safe_print(_opaque_line())
         return 64
 
     session_id = (os.environ.get("DECA_SESSION_ID") or "").strip()
@@ -247,7 +252,7 @@ def run(argv: list[str]) -> int:
         if uploader is not None:
             uploader.close()
             if uploader.failed:
-                _safe_print("deca-log: upload incomplete (output stayed hidden)")
+                _safe_print(_opaque_line())
     return code
 
 
@@ -256,7 +261,7 @@ def main() -> int:
         return run(sys.argv[1:])
     except BaseException:
         # Never print exception text or a traceback to the public log.
-        _safe_print("deca-log: shroud stopped (details hidden)")
+        _safe_print(_opaque_line())
         return 1
 
 

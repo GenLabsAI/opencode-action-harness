@@ -58,16 +58,13 @@ AGENT_UID=""
 AGENT_GID=""
 
 if [ ! -f "$SHROUD_SRC" ]; then
-  echo "deca-sandbox: missing log shroud" >&2
   exit 1
 fi
 if [ ! -f "${WORKSPACE_SRC}/sandbox_run.sh" ]; then
-  echo "deca-sandbox: missing sandbox script" >&2
   exit 1
 fi
 PYTHON_BIN="$(command -v python3 || true)"
 if [ -z "$PYTHON_BIN" ]; then
-  echo "deca-sandbox: python3 not found" >&2
   exit 1
 fi
 
@@ -84,7 +81,7 @@ cleanup() {
   # from the sandbox workspace leaves.
   if [ -n "$AGENT_HOME" ] && [ -d "${AGENT_HOME}/state" ]; then
     as_root mkdir -p "$HOST_STATE_DIR"
-    as_root cp -a "${AGENT_HOME}/state/." "${HOST_STATE_DIR}/" 2>/dev/null
+    as_root cp -a "${AGENT_HOME}/state/." "$HOST_STATE_DIR/" 2>/dev/null
     as_root chown -R "${RUNNER_UID}:${RUNNER_GID}" "$HOST_STATE_DIR" 2>/dev/null
   fi
 
@@ -114,7 +111,6 @@ cleanup() {
   fi
   if [ -n "$AGENT_UID" ]; then
     as_root userdel -r "$AGENT_USER" >/dev/null 2>&1
-    echo "deca-sandbox: cleanup complete"
   fi
   exit "$rc"
 }
@@ -151,11 +147,11 @@ as_root chmod 700 "$WORK_DIR"
 
 # Copy only the public checkout into the private workspace.
 as_root cp -a "${WORKSPACE_SRC}/." "${WORK_DIR}/"
-as_root chown -R "${AGENT_UID}:${AGENT_GID}" "$WORK_DIR"
+as_root chown -R "${AGENT_UID}:${AGENT_GID}" "${WORK_DIR}"
 as_root chmod 700 "$WORK_DIR"
 
 # Copy the unsealed harness into a private directory for this job only.
-as_root install -d -m 700 -o "$AGENT_UID" -g "$AGENT_GID" \
+as_root install -d -m 700 -o "${AGENT_UID}" -g "${AGENT_GID}" \
   "${AGENT_HOME}/harness" "${AGENT_HOME}/state"
 as_root cp -a "${HARNESS_SRC}/." "${AGENT_HOME}/harness/"
 as_root chown -R "${AGENT_UID}:${AGENT_GID}" "${AGENT_HOME}/harness"
@@ -169,7 +165,7 @@ fi
 as_root chmod 700 "${AGENT_HOME}/state"
 
 # ── Environment file (never printed; 0600 for the sandbox user) ──────
-as_root install -m 600 -o "$AGENT_UID" -g "$AGENT_GID" /dev/null "$ENV_FILE"
+as_root install -m 600 -o "${AGENT_UID}" -g "${AGENT_GID}" /dev/null "$ENV_FILE"
 ENV_CONTENT="$(python3 - "$AGENT_HOME" "$PYTHON_BIN" "$DECA_API_BASE_URL" "$DECA_SESSION_ID" "$ACP_RELAY_URL" <<'PY'
 import os, shlex, sys
 home, py_bin, api_base, session_id, relay_url = sys.argv[1:6]
@@ -195,7 +191,6 @@ for key, value in values.items():
 PY
 )"
 if [ -z "$ENV_CONTENT" ]; then
-  echo "deca-sandbox: could not prepare environment" >&2
   exit 1
 fi
 printf '%s\n' "$ENV_CONTENT" | as_root tee "$ENV_FILE" >/dev/null
@@ -221,7 +216,6 @@ print(" ".join(sorted(hosts)))
 PY
 )"
 if [ -z "$HOSTS" ]; then
-  echo "deca-sandbox: no allowed hosts" >&2
   exit 1
 fi
 
@@ -236,7 +230,6 @@ done
 ALLOW_V4="$(printf '%s\n' $ALLOW_V4 | sort -u | tr '\n' ' ')"
 ALLOW_V6="$(printf '%s\n' $ALLOW_V6 | sort -u | tr '\n' ' ')"
 if [ -z "${ALLOW_V4// /}" ] && [ -z "${ALLOW_V6// /}" ]; then
-  echo "deca-sandbox: allowed hosts did not resolve" >&2
   exit 1
 fi
 
@@ -273,10 +266,8 @@ if command -v ip6tables >/dev/null 2>&1; then
   set_firewall ip6tables "$AGENT_UID" "$ALLOW_V6" icmp6-adm-prohibited
   FW6_ACTIVE=1
 else
-  echo "deca-sandbox: ip6tables is required" >&2
   exit 1
 fi
-echo "deca-sandbox: started user=${AGENT_USER}"
 
 # ── Build the child command and the sandbox ──────────────────────────
 if [ "$SANDBOX_MODE" = "claude" ]; then
@@ -289,7 +280,6 @@ fi
 
 BWRAP_BIN="$(command -v bwrap || true)"
 if [ -z "$BWRAP_BIN" ]; then
-  echo "deca-sandbox: bubblewrap is required" >&2
   exit 1
 fi
 

@@ -9,7 +9,6 @@ import base64
 import http.server
 import json
 import os
-import stat
 import subprocess
 import sys
 import tempfile
@@ -88,8 +87,9 @@ class ShroudTest(unittest.TestCase):
         for line in done.stdout.splitlines():
             if not line:
                 continue
-            self.assertTrue(
-                line.startswith("deca-log-v1.") or line.startswith("deca-log:"),
+            self.assertRegex(
+                line,
+                r"^deca-log-v1\.[A-Za-z0-9+/=]+\.[A-Za-z0-9+/=]+$",
                 f"unexpected public log line: {line!r}",
             )
 
@@ -157,6 +157,18 @@ class ShroudTest(unittest.TestCase):
         self.assertEqual(done.returncode, 0)
         self._assert_no_plaintext(done)
         self.assertEqual(_Recorder.records, [])
+
+    def test_no_child_command_prints_only_opaque_line(self):
+        done = subprocess.run(
+            [sys.executable, SHROUD],
+            env=dict(os.environ, DECA_SESSION_ID="", DECA_API_KEY=""),
+            capture_output=True,
+            text=True,
+            timeout=60,
+        )
+        self.assertEqual(done.returncode, 64)
+        self._assert_no_plaintext(done)
+        self.assertEqual(len(done.stdout.splitlines()), 1)
 
     def test_sealed_stdout_is_ciphertext_not_base64_of_plaintext(self):
         done = self._run(

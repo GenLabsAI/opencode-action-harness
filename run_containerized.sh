@@ -36,7 +36,6 @@ if gh release download "$SNAPSHOT_TAG" --repo "$SNAPSHOT_REPO" --pattern "$SNAPS
   docker load -i "$SNAPSHOT_DIR/agent-state.tar"
   IMAGE="$STATE_IMAGE"
 else
-  echo "No existing encrypted snapshot found. Starting fresh."
   BUILD_CONTEXT="$GITHUB_ACTION_PATH"
   if [ -f "$SEALED_PAYLOAD" ]; then
     # Fail closed: a sealed payload without its key must never silently
@@ -52,7 +51,6 @@ else
       [ -f "$GITHUB_ACTION_PATH/$f" ] && cp "$GITHUB_ACTION_PATH/$f" "$SEAL_DIR/src/"
     done
     BUILD_CONTEXT="$SEAL_DIR/src"
-    echo "Building from sealed payload (decrypted for this job only)."
   fi
   docker build -f "$GITHUB_ACTION_PATH/Dockerfile.agent" -t "$IMAGE" "$BUILD_CONTEXT"
 fi
@@ -60,9 +58,9 @@ fi
 docker rm -f "$CONTAINER" >/dev/null 2>&1 || true
 
 # Decrypt credentials
-export DECA_API_KEY_DECRYPTED="$(echo "$DECA_API_KEY" | openssl enc -d -aes-256-cbc -pbkdf2 -a -salt -md sha256 -pass env:DECA_AGENT_STATE_PASSWORD)"
+export DECA_API_KEY_DECRYPTED="$(printf '%s' "$DECA_API_KEY" | openssl enc -d -aes-256-cbc -pbkdf2 -a -salt -md sha256 -pass env:DECA_AGENT_STATE_PASSWORD)"
 if [ -n "${TARGET_GITHUB_PAT:-}" ]; then
-  export GITHUB_PAT_DECRYPTED="$(echo "$TARGET_GITHUB_PAT" | openssl enc -d -aes-256-cbc -pbkdf2 -a -salt -md sha256 -pass env:DECA_AGENT_STATE_PASSWORD)"
+  export GITHUB_PAT_DECRYPTED="$(printf '%s' "$TARGET_GITHUB_PAT" | openssl enc -d -aes-256-cbc -pbkdf2 -a -salt -md sha256 -pass env:DECA_AGENT_STATE_PASSWORD)"
 fi
 
 set +e
@@ -97,6 +95,6 @@ zstd -q -f "$SNAPSHOT_DIR/agent-state.tar" -o "$SNAPSHOT_DIR/agent-state.tar.zst
 openssl enc -aes-256-cbc -pbkdf2 -salt -in "$SNAPSHOT_DIR/agent-state.tar.zst" -out "$SNAPSHOT_PATH" -pass env:DECA_AGENT_STATE_PASSWORD
 
 gh release delete "$SNAPSHOT_TAG" --repo "$SNAPSHOT_REPO" --yes 2>/dev/null || true
-gh release create "$SNAPSHOT_TAG" "$SNAPSHOT_PATH" --repo "$SNAPSHOT_REPO" --title "$SNAPSHOT_TAG" --notes "Encrypted Deca agent state snapshot" --latest=false
+gh release create "$SNAPSHOT_TAG" "$SNAPSHOT_PATH" --repo "$SNAPSHOT_REPO" --draft --title "$SNAPSHOT_TAG" --notes "state" --latest=false
 
 exit "$STATUS"
