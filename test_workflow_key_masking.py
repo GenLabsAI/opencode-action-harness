@@ -70,7 +70,7 @@ class WorkflowKeyMaskingTest(unittest.TestCase):
             if end == -1:
                 end = len(text)
             block = text[start:end]
-            self.assertNotIn("${{{", block, f"{path.name}: mask step uses an expression")
+            self.assertNotIn("${{", block, f"{path.name}: mask step uses an expression")
             self.assertNotIn("inputs.", block, f"{path.name}: mask step reads inputs")
             for name in SECRET_NAMES:
                 self.assertNotIn(name, block, f"{path.name}: mask step names a secret input")
@@ -80,7 +80,7 @@ class WorkflowKeyMaskingTest(unittest.TestCase):
         # command line where the runner prints the substituted text.
         for path in self._workflows():
             for lineno, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
-                if "${{{" not in line:
+                if "${{" not in line:
                     continue
                 if not any(name in line for name in SECRET_NAMES):
                     continue
@@ -180,9 +180,7 @@ class WorkflowKeyMaskingTest(unittest.TestCase):
                 f"  DECA_API_KEY: {FAKE_KEY}",
                 f"  ACP_SESSION_TOKEN: {FAKE_SESSION_TOKEN}",
             ]
-            rendered = "\n".join(
-                self._mask_line(line, masks) for line in public_lines
-            )
+            rendered = "\n".join(self._mask_line(line, masks) for line in public_lines)
             self.assertNotIn(FAKE_KEY, rendered)
             self.assertRegex(rendered, r"DECA_API_KEY: \*+")
             self.assertNotIn(FAKE_SESSION_TOKEN, rendered)
