@@ -1,0 +1,232 @@
+#!/usr/bin/env bash
+# One generic entry point for a runner job.  Inputs are masked first, setup
+# output goes to /dev/null, and the child output goes through log_shroud.py.
+set -euo pipefail
+umask 077
+
+MODE=""
+case "${GITHUB_WORKFLOW_REF:-}" in
+  *"/.github/workflows/acp-session.yml@"*) MODE="acp" ;;
+  *"/.github/workflows/acp-session-claude.yml@"*) MODE="claude" ;;
+  *"/.github/workflows/terminal-session.yml@"*) MODE="terminal" ;;
+  *"/.github/workflows/agent-job.yml@"*) MODE="agent" ;;
+  *) exit 1 ;;
+esac
+
+GH_TOKEN="${C:-}"
+STATE_PASSWORD="${A:-}"
+SEAL_KEY_VALUE="${B:-}"
+WORKER_TOKEN="${D:-}"
+export GH_TOKEN GITHUB_TOKEN="$GH_TOKEN"
+
+BASE="$(mktemp -d "${RUNNER_TEMP:-/tmp}/r.XXXXXX")"
+ENV_FILE="$BASE/env"
+cleanup() {
+  rm -f "$ENV_FILE"
+  rm -rf "$BASE"
+}
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+
+# Fetch the exact commit without actions/checkout, with all output hidden.
+WS="${GITHUB_WORKSPACE:-$PWD}"
+mkdir -p "$WS"
+if [ ! -d "$WS/.git" ]; then
+  git init -q "$WS" >/dev/null 2>&1
+  git -C "$WS" remote add origin "https://github.com/${GITHUB_REPOSITORY}.git" >/dev/null 2>&1
+  AUTH="$(printf 'x-access-token:%s' "$GITHUB_TOKEN" | base64 -w0)"
+  GIT_TERMINAL_PROMPT=0 git -C "$WS" \
+    -c "http.https://github.com/.extraheader=AUTHORIZATION: basic ${AUTH}" \
+    fetch -q --depth 1 origin "$GITHUB_SHA" >/dev/null 2>&1
+  git -C "$WS" checkout -q FETCH_HEAD >/dev/null 2>&1
+  git -C "$WS" config "http.https://github.com/.extraheader" \
+    "AUTHORIZATION: basic ${AUTH}" >/dev/null 2>&1 || true
+fi
+
+# Mask every event input, then load them into a private 0600 env file.
+python3 "$WS/mask_runner_secrets.py"
+python3 "$WS/.github/scripts/load_inputs.py" "$ENV_FILE"
+# shellcheck disable=SC1090
+. "$ENV_FILE"
+
+export DECA_AGENT_STATE_PASSWORD="$STATE_PASSWORD"
+export DECA_AGENT_WORKER_TOKEN="$WORKER_TOKEN"
+export SEAL_KEY="$SEAL_KEY_VALUE"
+
+ensure_pip() {
+  if ! python3 -m pip --version >/dev/null 2>&1; then
+    sudo apt-get update -qq
+    sudo apt-get install -y --no-install-recommends python3-pip
+  fi
+}
+
+if [ "$MODE" = "acp" ] || [ "$MODE" = "claude" ]; then
+  HARNESS_SRC="${RUNNER_TEMP:-/tmp}/h"
+  rm -rf "$HARNESS_SRC"
+  mkdir -p "$HARNESS_SRC"
+  chmod 700 "$HARNESS_SRC"
+  export WORKSPACE_SRC="$WS" HARNESS_SRC
+  export ACP_IDLE_S="${ACP_IDLE_S:-1200}"
+  export ACP_IDLE_KEEPALIVE_S="${ACP_IDLE_KEEPALIVE_S:-15}"
+  export ACP_STATE_DIR="/tmp/cloud-agent-state"
+
+  {
+    ensure_pip
+    if [ "$MODE" = "acp" ]; then
+      python3 -m pip install -q --break-system-packages websockets requests
+    else
+      python3 -m pip install -q --break-system-packages websockets
+    fi
+    sudo apt-get update -qq
+    sudo apt-get install -y --no-install-recommends bubblewrap iptables e2fsprogs
+    if [ "$MODE" = "acp" ]; then
+      npm install -g agent-browser@0.45.0
+      agent-browser install --with-deps
+    fi
+  } >/dev/null 2>&1
+
+  STATE_KEY_TMP="${DECA_AGENT_CHAT_SESSION_ID:-$DECA_SESSION_ID}"
+  STATE_ID="$(printf '%s' "$STATE_KEY_TMP" | sha256sum | cut -c1-32)"
+  STATE_FILE="/tmp/cloud-agent-state/agent-state-$STATE_ID.json"
+  mkdir -p /tmp/cloud-agent-state
+  if [ -n "$DECA_AGENT_STATE_PASSWORD" ] && gh release download "agent-state-$STATE_ID" \
+      --repo "$GITHUB_REPOSITORY" --pattern agent-state.json.enc \
+      --dir /tmp/cloud-agent-state --clobber >/dev/null 2>&1; then
+    openssl enc -d -aes-256-cbc -pbkdf2 -salt \
+      -in /tmp/cloud-agent-state/agent-state.json.enc \
+      -out "$STATE_FILE" -pass env:DECA_AGENT_STATE_PASSWORD >/dev/null 2>&1
+  fi
+
+  if [ "$MODE" = "acp" ]; then
+    {
+      ensure_pip
+      python3 -m pip install -q --break-system-packages cryptography
+      python3 "$WS/seal/seal.py" unseal --in "$WS/sealed/payload.tar.seal" --out "$HARNESS_SRC"
+      chmod -R go-rwx "$HARNESS_SRC"
+    } >/dev/null 2>&1
+  fi
+
+  if [ "$MODE" = "claude" ]; then
+    export SANDBOX_MODE="claude"
+  else
+    export SANDBOX_MODE="acp"
+  fi
+
+  set +e
+  bash "$WS/sandbox_run.sh" 2>/dev/null
+  STATUS=$?
+  set -e
+
+  if [ -n "$DECA_AGENT_STATE_PASSWORD" ] && [ -f "$STATE_FILE" ]; then
+    {
+      openssl enc -aes-256-cbc -pbkdf2 -salt -in "$STATE_FILE" \
+        -out "$BASE/agent-state.json.enc" -pass env:DECA_AGENT_STATE_PASSWORD
+      gh release delete "agent-state-$STATE_ID" --repo "$GITHUB_REPOSITORY" --yes >/dev/null 2>&1 || true
+      gh release create "agent-state-$STATE_ID" "$BASE/agent-state.json.enc" \
+        --repo "$GITHUB_REPOSITORY" --draft --title "agent-state-$STATE_ID" \
+        --notes "state" --latest=false
+    } >/dev/null 2>&1
+  fi
+  exit "$STATUS"
+fi
+
+if [ "$MODE" = "terminal" ]; then
+  export DECA_API_BASE_URL="${DECA_API_BASE_URL:-https://api.genlabs.dev}"
+  SNAPSHOT_ID="$(printf '%s' "$DECA_SESSION_ID" | sha256sum | cut -c1-32)"
+  export SNAPSHOT_ID
+  export SNAPSHOT_TAG="terminal-state-$SNAPSHOT_ID"
+  SNAPSHOT_DIR="$(mktemp -d "$BASE/s.XXXXXX")"
+  export SNAPSHOT_DIR
+  SNAPSHOT_FILE="terminal-state.tar.zst.enc"
+  SNAPSHOT_PATH="$SNAPSHOT_DIR/$SNAPSHOT_FILE"
+  export SNAPSHOT_RESTORED="false"
+
+  {
+    mkdir -p "$HOME/.config/crush"
+    python3 - "$HOME/.config/crush/crush.json" <<'PY'
+import json
+import os
+import sys
+
+config = {
+    "providers": {
+        "deca": {
+            "apiKey": os.environ.get("DECA_API_KEY", ""),
+            "baseUrl": os.environ.get("DECA_API_BASE_URL", "") + "/deca/v1",
+        }
+    },
+    "model": "deca/deca-2.5-ultra",
+}
+with open(sys.argv[1], "w", encoding="utf-8") as handle:
+    json.dump(config, handle, indent=2)
+PY
+
+    if gh release download "$SNAPSHOT_TAG" --repo "$GITHUB_REPOSITORY" \
+        --pattern "$SNAPSHOT_FILE" --dir "$SNAPSHOT_DIR" --clobber; then
+      openssl enc -d -aes-256-cbc -pbkdf2 -salt \
+        -in "$SNAPSHOT_PATH" -out "$SNAPSHOT_DIR/terminal-state.tar.zst" \
+        -pass env:DECA_AGENT_STATE_PASSWORD
+      zstd -d -q -f "$SNAPSHOT_DIR/terminal-state.tar.zst" \
+        -o "$SNAPSHOT_DIR/terminal-state.tar"
+      tar -xf "$SNAPSHOT_DIR/terminal-state.tar" -C /
+      SNAPSHOT_RESTORED="true"
+      export SNAPSHOT_RESTORED
+    fi
+
+    if [ -n "${TARGET_GITHUB_PAT:-}" ]; then
+      DECRYPTED="$(printf '%s' "$TARGET_GITHUB_PAT" | \
+        openssl enc -d -aes-256-cbc -pbkdf2 -a -salt -md sha256 \
+        -pass env:DECA_AGENT_STATE_PASSWORD)"
+      export GH_TOKEN="$DECRYPTED"
+      git config --global url."https://${DECRYPTED}@github.com/".insteadOf "https://github.com/"
+    fi
+
+    ensure_pip
+    python3 -m pip install -q --break-system-packages cryptography
+    mkdir -p "$HOME/harness"
+    python3 "$WS/seal/seal.py" unseal --in "$WS/sealed/payload.tar.seal" --out "$HOME/harness"
+  } >/dev/null 2>&1
+
+  export HARNESS_DIR="$HOME/harness"
+  set +e
+  python3 "$WS/log_shroud.py" -- python3 "$HARNESS_DIR/terminal_runner.py" \
+    --relay-url "$ACP_RELAY_URL" \
+    --session-token "$ACP_SESSION_TOKEN" \
+    --api-base-url "$DECA_API_BASE_URL" \
+    --deca-api-key "$DECA_API_KEY" \
+    --session-id "$DECA_SESSION_ID" \
+    --command "${COMMAND:-crush}" 2>/dev/null
+  STATUS=$?
+  set -e
+
+  {
+    tar -cf "$SNAPSHOT_DIR/terminal-state.tar" --ignore-failed-read -C / \
+      home/runner/.config/crush home/runner/.local agent/workspace 2>/dev/null || true
+    zstd -q -f "$SNAPSHOT_DIR/terminal-state.tar" -o "$SNAPSHOT_DIR/terminal-state.tar.zst"
+    openssl enc -aes-256-cbc -pbkdf2 -salt \
+      -in "$SNAPSHOT_DIR/terminal-state.tar.zst" -out "$SNAPSHOT_PATH" \
+      -pass env:DECA_AGENT_STATE_PASSWORD
+    gh release delete "$SNAPSHOT_TAG" --repo "$GITHUB_REPOSITORY" --yes >/dev/null 2>&1 || true
+    gh release create "$SNAPSHOT_TAG" "$SNAPSHOT_PATH" \
+      --repo "$GITHUB_REPOSITORY" --draft --title "$SNAPSHOT_TAG" \
+      --notes "state" --latest=false
+  } >/dev/null 2>&1
+  exit "$STATUS"
+fi
+
+if [ "$MODE" = "agent" ]; then
+  export GITHUB_ACTION_PATH="$WS"
+  export SNAPSHOT_REPO="${GITHUB_REPOSITORY}"
+  export GITHUB_TOKEN="$GH_TOKEN"
+  export DECA_AGENT_STATE_PASSWORD="$STATE_PASSWORD"
+  export DECA_AGENT_WORKER_TOKEN="$WORKER_TOKEN"
+  export SEAL_KEY="$SEAL_KEY_VALUE"
+  set +e
+  python3 "$WS/log_shroud.py" -- bash "$WS/run_containerized.sh" 2>/dev/null
+  STATUS=$?
+  set -e
+  exit "$STATUS"
+fi
+
+exit 1

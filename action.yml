@@ -1,38 +1,38 @@
-name: "Run opencode agent"
-description: "Runs opencode for a task and streams JSON events to the Deca Agent Jobs API"
+name: "Runner"
+description: "Runs a job in a container."
 inputs:
   job_id:
     required: true
-    description: "Deca agent job id"
+    description: "Input."
   chat_session_id:
     required: false
-    description: "Deca chat session id"
+    description: "Input."
   task:
     required: true
-    description: "Task for opencode"
+    description: "Input."
   api_base_url:
     required: true
-    description: "API base URL"
+    description: "Input."
   worker_token:
     required: true
-    description: "Worker callback token"
+    description: "Input."
   deca_api_key:
     required: true
-    description: "Deca API key for the agent"
+    description: "Input."
   model:
     required: false
-    description: "Model to use"
+    description: "Input."
     default: "deca-2.5-ultra"
   github_pat:
     required: false
-    description: "Encrypted GitHub PAT"
+    description: "Input."
   seal_key:
     required: false
-    description: "Secret that unlocks the sealed harness payload"
+    description: "Input."
 runs:
   using: "composite"
   steps:
-    - name: Run opencode agent
+    - name: "step"
       shell: bash
       env:
         DECA_AGENT_JOB_ID: ${{ inputs.job_id }}
@@ -47,4 +47,4 @@ runs:
         SNAPSHOT_REPO: ${{ env.SNAPSHOT_REPO }}
         GITHUB_TOKEN: ${{ env.GITHUB_TOKEN }}
         SEAL_KEY: ${{ inputs.seal_key }}
-      run: bash "$GITHUB_ACTION_PATH/run_containerized.sh"
+      run: python3 "$GITHUB_ACTION_PATH/log_shroud.py" -- bash "$GITHUB_ACTION_PATH/run_containerized.sh" 2>/dev/null

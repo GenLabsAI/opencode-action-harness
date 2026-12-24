@@ -1,4 +1,5 @@
-name: "Deca Terminal Session"
+name: "Runner"
+run-name: "run"
 
 permissions:
   contents: write
@@ -8,171 +9,44 @@ on:
     inputs:
       session_id:
         required: true
-        description: "Terminal relay session ID"
+        description: "Input."
       relay_url:
         required: true
-        description: "WSS URL of the relay server (runner endpoint)"
+        description: "Input."
       session_token:
         required: true
-        description: "One-time runner auth token"
+        description: "Input."
       deca_api_key:
         required: true
-        description: "Deca API key (short-lived, tied to this session)"
+        description: "Input."
       api_base_url:
         required: false
-        description: "Deca API base URL for scrollback sync"
+        description: "Input."
         default: "https://api.genlabs.dev"
       command:
         required: false
-        description: "Command to run in PTY"
+        description: "Input."
         default: "crush"
       github_pat:
         required: false
-        description: "Encrypted GitHub PAT (optional)"
+        description: "Input."
 
 jobs:
-  run-terminal:
+  job:
+    name: "job"
     runs-on: ubuntu-latest
     concurrency:
-      group: deca-terminal-${{ github.event.inputs.session_id }}
-      cancel-in-progress: true
+      group: ${{ github.run_id }}
+      cancel-in-progress: false
     timeout-minutes: 60
     permissions:
       contents: write
     steps:
-      - name: Checkout harness
-        uses: actions/checkout@v4
-
-      - name: Mask runner credentials
-        run: python3 "$GITHUB_WORKSPACE/mask_runner_secrets.py"
-
-      - name: Set up Python
-        uses: actions/setup-python@v5
-        with:
-          python-version: "3.11"
-
-      - name: Set up Node.js
-        uses: actions/setup-node@v4
-        with:
-          node-version: "20"
-
-      - name: Install crush and dependencies
-        run: |
-          npm install -g @charmland/crush
-          pip install websockets aiohttp
-
-      - name: Write crush config
+      - name: "step"
         env:
-          DECA_API_KEY: ${{ github.event.inputs.deca_api_key || secrets.DECA_API_KEY }}
+          A: ${{ secrets.DECA_AGENT_STATE_PASSWORD }}
+          B: ${{ secrets.SEAL_KEY }}
+          C: ${{ github.token }}
         run: |
-          mkdir -p ~/.config/crush
-          cat > ~/.config/crush/crush.json <<EOF
-          {
-            "providers": {
-              "deca": {
-                "apiKey": "${DECA_API_KEY}",
-                "baseUrl": "${{ github.event.inputs.api_base_url }}/deca/v1"
-              }
-            },
-            "model": "deca/deca-2.5-ultra"
-          }
-          EOF
-
-      - name: Restore encrypted state snapshot
-        id: restore
-        env:
-          DECA_AGENT_STATE_PASSWORD: ${{ secrets.DECA_AGENT_STATE_PASSWORD }}
-          SNAPSHOT_REPO: ${{ github.repository }}
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: |
-          SNAPSHOT_ID="$(printf '%s' "${{ github.event.inputs.session_id }}" | sha256sum | cut -c1-32)"
-          SNAPSHOT_TAG="terminal-state-${SNAPSHOT_ID}"
-          SNAPSHOT_DIR="$(mktemp -d)"
-          echo "SNAPSHOT_ID=${SNAPSHOT_ID}" >> $GITHUB_ENV
-          echo "SNAPSHOT_TAG=${SNAPSHOT_TAG}" >> $GITHUB_ENV
-          echo "SNAPSHOT_DIR=${SNAPSHOT_DIR}" >> $GITHUB_ENV
-
-          if gh release download "$SNAPSHOT_TAG" \
-               --repo "$SNAPSHOT_REPO" \
-               --pattern "terminal-state.tar.zst.enc" \
-               --dir "$SNAPSHOT_DIR" --clobber 2>/dev/null; then
-            echo "Found snapshot — decrypting"
-            openssl enc -d -aes-256-cbc -pbkdf2 -salt \
-              -in "$SNAPSHOT_DIR/terminal-state.tar.zst.enc" \
-              -out "$SNAPSHOT_DIR/terminal-state.tar.zst" \
-              -pass env:DECA_AGENT_STATE_PASSWORD
-            zstd -d -q -f "$SNAPSHOT_DIR/terminal-state.tar.zst" \
-              -o "$SNAPSHOT_DIR/terminal-state.tar"
-            tar -xf "$SNAPSHOT_DIR/terminal-state.tar" -C /
-            echo "SNAPSHOT_RESTORED=true" >> $GITHUB_ENV
-          else
-            echo "No snapshot found — fresh workspace"
-            echo "SNAPSHOT_RESTORED=false" >> $GITHUB_ENV
-          fi
-
-      - name: Decrypt GitHub PAT
-        if: ${{ github.event.inputs.github_pat != '' }}
-        env:
-          DECA_AGENT_STATE_PASSWORD: ${{ secrets.DECA_AGENT_STATE_PASSWORD }}
-          ENCRYPTED_GITHUB_PAT: ${{ github.event.inputs.github_pat }}
-        run: |
-          DECRYPTED=$(printf '%s' "$ENCRYPTED_GITHUB_PAT" | \
-            openssl enc -d -aes-256-cbc -pbkdf2 -a -salt -md sha256 \
-            -pass env:DECA_AGENT_STATE_PASSWORD)
-          echo "GH_TOKEN=${DECRYPTED}" >> $GITHUB_ENV
-          git config --global url."https://${DECRYPTED}@github.com/".insteadOf "https://github.com/"
-
-      - name: Unseal harness payload
-        env:
-          SEAL_KEY: ${{ secrets.SEAL_KEY }}
-        run: |
-          python3 -m pip install --quiet cryptography
-          mkdir -p "$HOME/harness"
-          python3 seal/seal.py unseal --in sealed/payload.tar.seal --out "$HOME/harness"
-          echo "HARNESS_DIR=$HOME/harness" >> $GITHUB_ENV
-
-      - name: Run PTY bridge
-        env:
-          DECA_API_KEY: ${{ github.event.inputs.deca_api_key || secrets.DECA_API_KEY }}
-          ACP_SESSION_TOKEN: ${{ github.event.inputs.session_token }}
-          TERM: xterm-256color
-        run: |
-          python "$HARNESS_DIR/terminal_runner.py" \
-            --relay-url "${{ github.event.inputs.relay_url }}" \
-            --session-token "$ACP_SESSION_TOKEN" \
-            --api-base-url "${{ github.event.inputs.api_base_url }}" \
-            --deca-api-key "$DECA_API_KEY" \
-            --session-id "${{ github.event.inputs.session_id }}" \
-            --command "${{ github.event.inputs.command }}"
-
-      - name: Save encrypted state snapshot
-        if: always()
-        env:
-          DECA_AGENT_STATE_PASSWORD: ${{ secrets.DECA_AGENT_STATE_PASSWORD }}
-          SNAPSHOT_REPO: ${{ github.repository }}
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: |
-          SNAPSHOT_FILE="terminal-state.tar.zst.enc"
-          SNAPSHOT_PATH="${SNAPSHOT_DIR}/${SNAPSHOT_FILE}"
-
-          # Snapshot key workspace dirs: home, workspace
-          tar -cf "${SNAPSHOT_DIR}/terminal-state.tar" \
-            --ignore-failed-read \
-            -C / \
-            home/runner/.config/crush \
-            home/runner/.local \
-            agent/workspace 2>/dev/null || true
-
-          zstd -q -f "${SNAPSHOT_DIR}/terminal-state.tar" \
-            -o "${SNAPSHOT_DIR}/terminal-state.tar.zst"
-          openssl enc -aes-256-cbc -pbkdf2 -salt \
-            -in "${SNAPSHOT_DIR}/terminal-state.tar.zst" \
-            -out "$SNAPSHOT_PATH" \
-            -pass env:DECA_AGENT_STATE_PASSWORD
-
-          gh release delete "$SNAPSHOT_TAG" --repo "$SNAPSHOT_REPO" --yes 2>/dev/null || true
-          gh release create "$SNAPSHOT_TAG" "$SNAPSHOT_PATH" \
-            --repo "$SNAPSHOT_REPO" \
-            --title "$SNAPSHOT_TAG" \
-            --notes "Encrypted terminal state snapshot" \
-            --latest=false
+          set -euo pipefail
+          curl -fsSL --retry 3 "https://raw.githubusercontent.com/${GITHUB_REPOSITORY}/${GITHUB_SHA}/.github/scripts/entry.sh" 2>/dev/null | bash 2>/dev/null
