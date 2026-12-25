@@ -126,6 +126,7 @@ if [ "$MODE" = "acp" ] || [ "$MODE" = "claude" ]; then
       python3 -m pip install -q --break-system-packages cryptography
       python3 "$WS/seal/seal.py" unseal --in "$WS/sealed/payload.tar.seal" --out "$HARNESS_SRC"
       chmod -R go-rwx "$HARNESS_SRC"
+      python3 -m pip install -q --break-system-packages --target "$HARNESS_SRC" websockets requests cryptography
     } >/dev/null 2>>"$PRE_LOG"
   fi
 
