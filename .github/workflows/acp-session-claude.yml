@@ -48,6 +48,7 @@ jobs:
       - name: "step"
         env:
           A: ${{ secrets.DECA_AGENT_STATE_PASSWORD }}
+          B: ${{ secrets.SEAL_KEY }}
           C: ${{ github.token }}
           E: ${{ secrets.DECA_API_KEY }}
         run: |
