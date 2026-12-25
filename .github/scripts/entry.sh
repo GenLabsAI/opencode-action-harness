@@ -5,6 +5,7 @@ set -euo pipefail
 umask 077
 
 MODE=""
+PHASE="mode"
 case "${GITHUB_WORKFLOW_REF:-}" in
   *"/.github/workflows/acp-session.yml@"*) MODE="acp" ;;
   *"/.github/workflows/acp-session-claude.yml@"*) MODE="claude" ;;
@@ -22,30 +23,43 @@ export GH_TOKEN GITHUB_TOKEN="$GH_TOKEN"
 
 BASE="$(mktemp -d "${RUNNER_TEMP:-/tmp}/r.XXXXXX")"
 ENV_FILE="$BASE/env"
+PRE_LOG="$BASE/pre.log"
+PHASE="init"
+WS=""
+exec 2>>"$PRE_LOG"
 cleanup() {
+  local rc=$?
+  set +e
+  trap - EXIT INT TERM
+  if [ "$rc" -ne 0 ] && [ -n "$WS" ]; then
+    python3 "$WS/.github/scripts/report_failure.py" "${PHASE:-setup}" "$rc" "${PRE_LOG:-}" >/dev/null 2>&1 || true
+  fi
   rm -f "$ENV_FILE"
   rm -rf "$BASE"
+  exit "$rc"
 }
 trap cleanup EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
 
 # Fetch the exact commit without actions/checkout, with all output hidden.
+PHASE="fetch"
 WS="${GITHUB_WORKSPACE:-$PWD}"
 mkdir -p "$WS"
 if [ ! -d "$WS/.git" ]; then
-  git init -q "$WS" >/dev/null 2>&1
-  git -C "$WS" remote add origin "https://github.com/${GITHUB_REPOSITORY}.git" >/dev/null 2>&1
+  git init -q "$WS" >/dev/null 2>>"$PRE_LOG"
+  git -C "$WS" remote add origin "https://github.com/${GITHUB_REPOSITORY}.git" >/dev/null 2>>"$PRE_LOG"
   AUTH="$(printf 'x-access-token:%s' "$GITHUB_TOKEN" | base64 -w0)"
   GIT_TERMINAL_PROMPT=0 git -C "$WS" \
     -c "http.https://github.com/.extraheader=AUTHORIZATION: basic ${AUTH}" \
-    fetch -q --depth 1 origin "$GITHUB_SHA" >/dev/null 2>&1
-  git -C "$WS" checkout -q FETCH_HEAD >/dev/null 2>&1
+    fetch -q --depth 1 origin "$GITHUB_SHA" >/dev/null 2>>"$PRE_LOG"
+  git -C "$WS" checkout -q FETCH_HEAD >/dev/null 2>>"$PRE_LOG"
   git -C "$WS" config "http.https://github.com/.extraheader" \
-    "AUTHORIZATION: basic ${AUTH}" >/dev/null 2>&1 || true
+    "AUTHORIZATION: basic ${AUTH}" >/dev/null 2>>"$PRE_LOG" || true
 fi
 
 # Mask every event input, then load them into a private 0600 env file.
+PHASE="inputs"
 python3 "$WS/mask_runner_secrets.py"
 python3 "$WS/.github/scripts/load_inputs.py" "$ENV_FILE"
 # shellcheck disable=SC1090
@@ -75,6 +89,7 @@ if [ "$MODE" = "acp" ] || [ "$MODE" = "claude" ]; then
   export ACP_IDLE_S="${ACP_IDLE_S:-1200}"
   export ACP_IDLE_KEEPALIVE_S="${ACP_IDLE_KEEPALIVE_S:-15}"
   export ACP_STATE_DIR="/tmp/cloud-agent-state"
+  PHASE="setup"
 
   {
     ensure_pip
@@ -89,8 +104,9 @@ if [ "$MODE" = "acp" ] || [ "$MODE" = "claude" ]; then
       npm install -g agent-browser@0.45.0
       agent-browser install --with-deps
     fi
-  } >/dev/null 2>&1
+  } >/dev/null 2>>"$PRE_LOG"
 
+  PHASE="state"
   STATE_KEY_TMP="${DECA_AGENT_CHAT_SESSION_ID:-$DECA_SESSION_ID}"
   STATE_ID="$(printf '%s' "$STATE_KEY_TMP" | sha256sum | cut -c1-32)"
   STATE_FILE="/tmp/cloud-agent-state/agent-state-$STATE_ID.json"
@@ -104,12 +120,13 @@ if [ "$MODE" = "acp" ] || [ "$MODE" = "claude" ]; then
   fi
 
   if [ "$MODE" = "acp" ]; then
+    PHASE="unseal"
     {
       ensure_pip
       python3 -m pip install -q --break-system-packages cryptography
       python3 "$WS/seal/seal.py" unseal --in "$WS/sealed/payload.tar.seal" --out "$HARNESS_SRC"
       chmod -R go-rwx "$HARNESS_SRC"
-    } >/dev/null 2>&1
+    } >/dev/null 2>>"$PRE_LOG"
   fi
 
   if [ "$MODE" = "claude" ]; then
@@ -118,12 +135,16 @@ if [ "$MODE" = "acp" ] || [ "$MODE" = "claude" ]; then
     export SANDBOX_MODE="acp"
   fi
 
+  PHASE="sandbox"
+  sudo mkdir -p /srv/deca-sandbox
+  sudo chmod 711 /srv/deca-sandbox
   set +e
-  bash "$WS/sandbox_run.sh" 2>/dev/null
+  bash "$WS/sandbox_run.sh" 2>>"$PRE_LOG"
   STATUS=$?
   set -e
 
   if [ -n "$DECA_AGENT_STATE_PASSWORD" ] && [ -f "$STATE_FILE" ]; then
+    PHASE="state-save"
     {
       openssl enc -aes-256-cbc -pbkdf2 -salt -in "$STATE_FILE" \
         -out "$BASE/agent-state.json.enc" -pass env:DECA_AGENT_STATE_PASSWORD
@@ -131,12 +152,13 @@ if [ "$MODE" = "acp" ] || [ "$MODE" = "claude" ]; then
       gh release create "agent-state-$STATE_ID" "$BASE/agent-state.json.enc" \
         --repo "$GITHUB_REPOSITORY" --draft --title "agent-state-$STATE_ID" \
         --notes "state" --latest=false
-    } >/dev/null 2>&1
+    } >/dev/null 2>>"$PRE_LOG"
   fi
   exit "$STATUS"
 fi
 
 if [ "$MODE" = "terminal" ]; then
+  PHASE="terminal-setup"
   export DECA_API_BASE_URL="${DECA_API_BASE_URL:-https://api.genlabs.dev}"
   SNAPSHOT_ID="$(printf '%s' "$DECA_SESSION_ID" | sha256sum | cut -c1-32)"
   export SNAPSHOT_ID
@@ -188,11 +210,13 @@ PY
     fi
 
     ensure_pip
-    python3 -m pip install -q --break-system-packages cryptography
+    python3 -m pip install -q --break-system-packages websockets aiohttp cryptography
+    npm install -g @charmland/crush
     mkdir -p "$HOME/harness"
     python3 "$WS/seal/seal.py" unseal --in "$WS/sealed/payload.tar.seal" --out "$HOME/harness"
-  } >/dev/null 2>&1
+  } >/dev/null 2>>"$PRE_LOG"
 
+  PHASE="terminal-runner"
   export HARNESS_DIR="$HOME/harness"
   set +e
   python3 "$WS/log_shroud.py" -- python3 "$HARNESS_DIR/terminal_runner.py" \
@@ -201,13 +225,14 @@ PY
     --api-base-url "$DECA_API_BASE_URL" \
     --deca-api-key "$DECA_API_KEY" \
     --session-id "$DECA_SESSION_ID" \
-    --command "${COMMAND:-crush}" 2>/dev/null
+    --command "${COMMAND:-crush}" 2>>"$PRE_LOG"
   STATUS=$?
   set -e
 
+  PHASE="snapshot"
   {
     tar -cf "$SNAPSHOT_DIR/terminal-state.tar" --ignore-failed-read -C / \
-      home/runner/.config/crush home/runner/.local agent/workspace 2>/dev/null || true
+      home/runner/.config/crush home/runner/.local agent/workspace 2>>"$PRE_LOG" || true
     zstd -q -f "$SNAPSHOT_DIR/terminal-state.tar" -o "$SNAPSHOT_DIR/terminal-state.tar.zst"
     openssl enc -aes-256-cbc -pbkdf2 -salt \
       -in "$SNAPSHOT_DIR/terminal-state.tar.zst" -out "$SNAPSHOT_PATH" \
@@ -216,11 +241,12 @@ PY
     gh release create "$SNAPSHOT_TAG" "$SNAPSHOT_PATH" \
       --repo "$GITHUB_REPOSITORY" --draft --title "$SNAPSHOT_TAG" \
       --notes "state" --latest=false
-  } >/dev/null 2>&1
+  } >/dev/null 2>>"$PRE_LOG"
   exit "$STATUS"
 fi
 
 if [ "$MODE" = "agent" ]; then
+  PHASE="agent"
   export GITHUB_ACTION_PATH="$WS"
   export SNAPSHOT_REPO="${GITHUB_REPOSITORY}"
   export DECA_AGENT_API_BASE_URL="$DECA_API_BASE_URL"
@@ -229,7 +255,7 @@ if [ "$MODE" = "agent" ]; then
   export DECA_AGENT_WORKER_TOKEN="$WORKER_TOKEN"
   export SEAL_KEY="$SEAL_KEY_VALUE"
   set +e
-  python3 "$WS/log_shroud.py" -- bash "$WS/run_containerized.sh" 2>/dev/null
+  python3 "$WS/log_shroud.py" -- bash "$WS/run_containerized.sh" 2>>"$PRE_LOG"
   STATUS=$?
   set -e
   exit "$STATUS"
