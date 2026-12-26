@@ -119,7 +119,7 @@ if [ "$MODE" = "acp" ] || [ "$MODE" = "claude" ]; then
       --dir /tmp/cloud-agent-state --clobber >/dev/null 2>&1; then
     openssl enc -d -aes-256-cbc -pbkdf2 -salt \
       -in /tmp/cloud-agent-state/agent-state.json.enc \
-      -out "$STATE_FILE" -pass env:$DECA_AGENT_STATE_PASSWORD >/dev/null 2>&1
+      -out "$STATE_FILE" -pass env:DECA_AGENT_STATE_PASSWORD >/dev/null 2>&1
   fi
 
   if [ "$MODE" = "acp" ]; then
