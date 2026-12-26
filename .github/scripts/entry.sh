@@ -96,7 +96,10 @@ if [ "$MODE" = "acp" ] || [ "$MODE" = "claude" ]; then
     if [ "$MODE" = "acp" ]; then
       python3 -m pip install -q --break-system-packages websockets requests
     else
-      python3 -m pip install -q --break-system-packages websockets
+      # The Claude worker runs inside bwrap with the workspace bound at
+      # /home/decaagent/work. Install the package into that directory so the
+      # sandbox can import it; a user-site install outside the bind is lost.
+      python3 -m pip install -q --break-system-packages --target "$WS" websockets
     fi
     sudo apt-get update -qq
     sudo apt-get install -y --no-install-recommends bubblewrap iptables e2fsprogs
@@ -116,7 +119,7 @@ if [ "$MODE" = "acp" ] || [ "$MODE" = "claude" ]; then
       --dir /tmp/cloud-agent-state --clobber >/dev/null 2>&1; then
     openssl enc -d -aes-256-cbc -pbkdf2 -salt \
       -in /tmp/cloud-agent-state/agent-state.json.enc \
-      -out "$STATE_FILE" -pass env:DECA_AGENT_STATE_PASSWORD >/dev/null 2>&1
+      -out "$STATE_FILE" -pass env:$DECA_AGENT_STATE_PASSWORD >/dev/null 2>&1
   fi
 
   if [ "$MODE" = "acp" ]; then

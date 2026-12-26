@@ -26,6 +26,10 @@ RUN npm install -g agent-browser@0.45.0 \
     && agent-browser install --with-deps \
     && agent-browser --version
 
+# The Claude Code worker uses websockets to talk to the relay; install it in the
+# image so acp_claude.py does not fail on import.
+RUN python3 -m pip install --no-cache-dir --break-system-packages websockets
+
 COPY runner.py /agent/harness/runner.py
 COPY git-askpass.sh /agent/harness/git-askpass.sh
 RUN chmod +x /agent/harness/git-askpass.sh \
