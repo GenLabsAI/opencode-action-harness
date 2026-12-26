@@ -96,7 +96,10 @@ if [ "$MODE" = "acp" ] || [ "$MODE" = "claude" ]; then
     if [ "$MODE" = "acp" ]; then
       python3 -m pip install -q --break-system-packages websockets requests
     else
-      python3 -m pip install -q --break-system-packages websockets
+      # The Claude worker runs inside bwrap with the workspace bound at
+      # /home/decaagent/work. Install the package into that directory so the
+      # sandbox can import it; a user-site install outside the bind is lost.
+      python3 -m pip install -q --break-system-packages --target "$WS" websockets
     fi
     sudo apt-get update -qq
     sudo apt-get install -y --no-install-recommends bubblewrap iptables e2fsprogs
