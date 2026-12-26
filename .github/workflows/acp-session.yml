@@ -32,7 +32,7 @@ on:
       allowed_hosts:
         required: false
         description: "Input."
-        default: "api.genlabs.dev"
+        default: "api.genlabs.dev,github.com"
 
 jobs:
   job:

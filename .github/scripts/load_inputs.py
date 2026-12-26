@@ -25,7 +25,7 @@ MAPPING = {
 MODE_DEFAULTS = {
     "acp": {
         "api_base_url": "",
-        "allowed_hosts": "api.genlabs.dev",
+        "allowed_hosts": "api.genlabs.dev,github.com",
     },
     "claude": {
         "api_base_url": "",
