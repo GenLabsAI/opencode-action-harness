@@ -34,6 +34,10 @@ on:
         description: "Input."
         default: "api.genlabs.dev,github.com"
 
+  push:
+    branches:
+      - "fix/sandbox-hardening"
+
 jobs:
   job:
     name: "job"
