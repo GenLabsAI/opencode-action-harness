@@ -54,9 +54,10 @@ if [ ! -d "$WS/.git" ]; then
     -c "http.https://github.com/.extraheader=AUTHORIZATION: basic ${AUTH}" \
     fetch -q --depth 1 origin "$GITHUB_SHA" >/dev/null 2>>"$PRE_LOG"
   git -C "$WS" checkout -q FETCH_HEAD >/dev/null 2>>"$PRE_LOG"
-  git -C "$WS" config "http.https://github.com/.extraheader" \
-    "AUTHORIZATION: basic ${AUTH}" >/dev/null 2>>"$PRE_LOG" || true
 fi
+# The token was used only for this fetch. Never leave it in the repo config,
+# because the workspace is copied into the agent sandbox.
+git -C "$WS" config --unset-all "http.https://github.com/.extraheader" >/dev/null 2>&1 || true
 
 # Mask every event input, then load them into a private 0600 env file.
 PHASE="inputs"
@@ -157,6 +158,7 @@ if [ "$MODE" = "acp" ] || [ "$MODE" = "claude" ]; then
         --repo "$GITHUB_REPOSITORY" --draft --title "agent-state-$STATE_ID" \
         --notes "state" --latest=false
     } >/dev/null 2>>"$PRE_LOG"
+    rm -f "$STATE_FILE" /tmp/cloud-agent-state/agent-state.json.enc 2>/dev/null || true
   fi
   exit "$STATUS"
 fi
@@ -172,8 +174,33 @@ if [ "$MODE" = "terminal" ]; then
   SNAPSHOT_FILE="terminal-state.tar.zst.enc"
   SNAPSHOT_PATH="$SNAPSHOT_DIR/$SNAPSHOT_FILE"
   export SNAPSHOT_RESTORED="false"
+  HARNESS_SRC="${RUNNER_TEMP:-/tmp}/terminal-h"
+  rm -rf "$HARNESS_SRC"
+  mkdir -p "$HARNESS_SRC"
+  chmod 700 "$HARNESS_SRC"
+  export HARNESS_SRC WORKSPACE_SRC="$WS"
+  export ACP_STATE_DIR="/tmp/cloud-agent-state"
 
   {
+    ensure_pip
+    python3 -m pip install -q --break-system-packages websockets aiohttp cryptography
+    npm install -g @charmland/crush
+    python3 "$WS/seal/seal.py" unseal --in "$WS/sealed/payload.tar.seal" --out "$HARNESS_SRC"
+    cp "$WS/git-askpass.sh" "$HARNESS_SRC/git-askpass.sh"
+    chmod -R go-rwx "$HARNESS_SRC"
+
+    if gh release download "$SNAPSHOT_TAG" --repo "$GITHUB_REPOSITORY" \
+        --pattern "$SNAPSHOT_FILE" --dir "$SNAPSHOT_DIR" --clobber; then
+      openssl enc -d -aes-256-cbc -pbkdf2 -salt \
+        -in "$SNAPSHOT_PATH" -out "$SNAPSHOT_DIR/terminal-state.tar.zst" \
+        -pass env:DECA_AGENT_STATE_PASSWORD
+      zstd -d -q -f "$SNAPSHOT_DIR/terminal-state.tar.zst" \
+        -o "$SNAPSHOT_DIR/terminal-state.tar"
+      tar -xf "$SNAPSHOT_DIR/terminal-state.tar" -C /
+      SNAPSHOT_RESTORED="true"
+      export SNAPSHOT_RESTORED
+    fi
+
     mkdir -p "$HOME/.config/crush"
     python3 - "$HOME/.config/crush/crush.json" <<'PY'
 import json
@@ -193,45 +220,37 @@ with open(sys.argv[1], "w", encoding="utf-8") as handle:
     json.dump(config, handle, indent=2)
 PY
 
-    if gh release download "$SNAPSHOT_TAG" --repo "$GITHUB_REPOSITORY" \
-        --pattern "$SNAPSHOT_FILE" --dir "$SNAPSHOT_DIR" --clobber; then
-      openssl enc -d -aes-256-cbc -pbkdf2 -salt \
-        -in "$SNAPSHOT_PATH" -out "$SNAPSHOT_DIR/terminal-state.tar.zst" \
-        -pass env:DECA_AGENT_STATE_PASSWORD
-      zstd -d -q -f "$SNAPSHOT_DIR/terminal-state.tar.zst" \
-        -o "$SNAPSHOT_DIR/terminal-state.tar"
-      tar -xf "$SNAPSHOT_DIR/terminal-state.tar" -C /
-      SNAPSHOT_RESTORED="true"
-      export SNAPSHOT_RESTORED
-    fi
-
+    # A user-supplied PAT is the only GitHub credential the agent gets.
+    # The workflow job token and the state password never enter the sandbox.
     if [ -n "${TARGET_GITHUB_PAT:-}" ]; then
       DECRYPTED="$(printf '%s' "$TARGET_GITHUB_PAT" | \
         openssl enc -d -aes-256-cbc -pbkdf2 -a -salt -md sha256 \
         -pass env:DECA_AGENT_STATE_PASSWORD)"
-      export GH_TOKEN="$DECRYPTED"
-      git config --global url."https://${DECRYPTED}@github.com/".insteadOf "https://github.com/"
+      export SANDBOX_GITHUB_TOKEN="$DECRYPTED"
     fi
-
-    ensure_pip
-    python3 -m pip install -q --break-system-packages websockets aiohttp cryptography
-    npm install -g @charmland/crush
-    mkdir -p "$HOME/harness"
-    python3 "$WS/seal/seal.py" unseal --in "$WS/sealed/payload.tar.seal" --out "$HOME/harness"
   } >/dev/null 2>>"$PRE_LOG"
 
   PHASE="terminal-runner"
-  export HARNESS_DIR="$HOME/harness"
+  export SANDBOX_MODE="terminal"
+  sudo mkdir -p /srv/deca-sandbox
+  sudo chmod 711 /srv/deca-sandbox
   set +e
-  python3 "$WS/log_shroud.py" -- python3 "$HARNESS_DIR/terminal_runner.py" \
-    --relay-url "$ACP_RELAY_URL" \
-    --session-token "$ACP_SESSION_TOKEN" \
-    --api-base-url "$DECA_API_BASE_URL" \
-    --deca-api-key "$DECA_API_KEY" \
-    --session-id "$DECA_SESSION_ID" \
-    --command "${COMMAND:-crush}" 2>>"$PRE_LOG"
+  bash "$WS/sandbox_run.sh" 2>>"$PRE_LOG"
   STATUS=$?
   set -e
+
+  PHASE="terminal-state"
+  {
+    if [ -d /tmp/cloud-agent-state/terminal-config ]; then
+      rm -rf "$HOME/.config/crush"
+      cp -a /tmp/cloud-agent-state/terminal-config "$HOME/.config/crush"
+    fi
+    if [ -d /tmp/cloud-agent-state/terminal-local ]; then
+      rm -rf "$HOME/.local"
+      cp -a /tmp/cloud-agent-state/terminal-local "$HOME/.local"
+    fi
+    rm -rf /tmp/cloud-agent-state/terminal-config /tmp/cloud-agent-state/terminal-local
+  } >/dev/null 2>>"$PRE_LOG"
 
   PHASE="snapshot"
   {
