@@ -1,27 +1,34 @@
 #!/usr/bin/env bash
-# Tight sandbox launcher for the Deca ACP Session runner.
+# Tight sandbox launcher for a Deca cloud runner job.
 #
 # What it does for one job:
 #   * creates a separate low-privilege user (no sudo, password locked);
 #   * mounts a size-limited private filesystem for the workspace;
-#   * copies only the public checkout, the unsealed harness and the state
-#     file into private paths, then runs the agent in a bubblewrap sandbox
-#     that exposes only a minimal root filesystem (no host home, no other
-#     job workspaces, no host /tmp);
-#   * limits egress with iptables owner rules to the Deca API and the
-#     configured allowed hosts (TCP 443) plus the DNS resolver;
+#   * copies only the public checkout, the unsealed harness and this
+#     session's state file into private paths, then runs the agent in a
+#     bubblewrap sandbox that exposes only a minimal root filesystem (no
+#     host home, no other job workspaces, no host /tmp, no docker socket);
+#   * drops every capability, uses a new user/pid/ipc/uts/cgroup namespace
+#     and no_new_privs;
+#   * limits egress with iptables owner rules: public internet on TCP 80
+#     and 443 plus DNS, and a hard reject for host addresses, private
+#     ranges, link-local addresses and cloud metadata endpoints;
 #   * applies CPU, memory, task and disk limits;
 #   * runs the agent through log_shroud.py, so no command output reaches the
 #     public job log;
 #   * on exit (success or failure) copies the state file back, removes the
 #     workspace, harness copy and user, and removes the firewall rules.
 #
+# The sandbox never receives the workflow job token, the seal key or the
+# state password. A job that genuinely needs a user-supplied GitHub token
+# gets that one token from SANDBOX_GITHUB_TOKEN.
+#
 # Required env (set by the workflow):
 #   DECA_SESSION_ID, ACP_RELAY_URL, HARNESS_SRC, WORKSPACE_SRC
 # Optional env:
 #   DECA_API_KEY, DECA_API_BASE_URL, ACP_SESSION_TOKEN,
-#   DECA_AGENT_CHAT_SESSION_ID, DECA_AGENT_STATE_PASSWORD, GH_TOKEN,
-#   ACP_STATE_DIR, SANDBOX_ALLOWED_HOSTS, SANDBOX_MODE (acp|claude),
+#   DECA_AGENT_CHAT_SESSION_ID, SANDBOX_GITHUB_TOKEN, COMMAND,
+#   ACP_STATE_DIR, SANDBOX_MODE (acp|claude|terminal|probe),
 #   SANDBOX_CPU_QUOTA (default 200%), SANDBOX_CPU_SECONDS (default 7200),
 #   SANDBOX_MEMORY_MB (default 4096), SANDBOX_DISK_MB (default 4096),
 #   SANDBOX_PIDS (default 512)
@@ -34,7 +41,6 @@ set -euo pipefail
 
 DECA_API_BASE_URL="${DECA_API_BASE_URL:-https://api.genlabs.dev}"
 SANDBOX_MODE="${SANDBOX_MODE:-acp}"
-SANDBOX_ALLOWED_HOSTS="${SANDBOX_ALLOWED_HOSTS:-api.genlabs.dev}"
 SANDBOX_CPU_QUOTA="${SANDBOX_CPU_QUOTA:-200%}"
 SANDBOX_CPU_SECONDS="${SANDBOX_CPU_SECONDS:-7200}"
 SANDBOX_MEMORY_MB="${SANDBOX_MEMORY_MB:-4096}"
@@ -56,6 +62,7 @@ FW4_ACTIVE=0
 FW6_ACTIVE=0
 AGENT_UID=""
 AGENT_GID=""
+RUNNER_HOME="${HOME:-}"
 
 if [ ! -f "$SHROUD_SRC" ]; then
   exit 1
@@ -82,6 +89,17 @@ cleanup() {
   if [ -n "$AGENT_HOME" ] && [ -d "${AGENT_HOME}/state" ]; then
     as_root mkdir -p "$HOST_STATE_DIR"
     as_root cp -a "${AGENT_HOME}/state/." "$HOST_STATE_DIR/" 2>/dev/null
+    as_root chown -R "${RUNNER_UID}:${RUNNER_GID}" "$HOST_STATE_DIR" 2>/dev/null
+  fi
+  if [ "$SANDBOX_MODE" = "terminal" ] && [ -n "$AGENT_HOME" ]; then
+    if [ -d "${AGENT_HOME}/.config/crush" ]; then
+      as_root rm -rf "${HOST_STATE_DIR}/terminal-config"
+      as_root cp -a "${AGENT_HOME}/.config/crush" "${HOST_STATE_DIR}/terminal-config" 2>/dev/null
+    fi
+    if [ -d "${AGENT_HOME}/.local" ]; then
+      as_root rm -rf "${HOST_STATE_DIR}/terminal-local"
+      as_root cp -a "${AGENT_HOME}/.local" "${HOST_STATE_DIR}/terminal-local" 2>/dev/null
+    fi
     as_root chown -R "${RUNNER_UID}:${RUNNER_GID}" "$HOST_STATE_DIR" 2>/dev/null
   fi
 
@@ -152,7 +170,8 @@ as_root chmod 700 "$WORK_DIR"
 
 # Copy the unsealed harness into a private directory for this job only.
 as_root install -d -m 700 -o "${AGENT_UID}" -g "${AGENT_GID}" \
-  "${AGENT_HOME}/harness" "${AGENT_HOME}/state"
+  "${AGENT_HOME}/harness" "${AGENT_HOME}/state" \
+  "${AGENT_HOME}/.config" "${AGENT_HOME}/.local"
 as_root cp -a "${HARNESS_SRC}/." "${AGENT_HOME}/harness/"
 as_root chown -R "${AGENT_UID}:${AGENT_GID}" "${AGENT_HOME}/harness"
 as_root chmod -R go-rwx "${AGENT_HOME}/harness"
@@ -164,15 +183,29 @@ if [ -d "$HOST_STATE_DIR" ]; then
 fi
 as_root chmod 700 "${AGENT_HOME}/state"
 
+# The terminal agent needs its config and local installs inside the sandbox.
+if [ "$SANDBOX_MODE" = "terminal" ]; then
+  if [ -n "$RUNNER_HOME" ] && [ -d "${RUNNER_HOME}/.config/crush" ]; then
+    as_root cp -a "${RUNNER_HOME}/.config/crush" "${AGENT_HOME}/.config/crush"
+  fi
+  if [ -n "$RUNNER_HOME" ] && [ -d "${RUNNER_HOME}/.local" ]; then
+    as_root cp -a "${RUNNER_HOME}/.local/." "${AGENT_HOME}/.local/"
+  fi
+  as_root chown -R "${AGENT_UID}:${AGENT_GID}" "${AGENT_HOME}/.config" "${AGENT_HOME}/.local"
+  as_root chmod 700 "${AGENT_HOME}/.config" "${AGENT_HOME}/.local"
+fi
+
 # ── Environment file (never printed; 0600 for the sandbox user) ──────
 as_root install -m 600 -o "${AGENT_UID}" -g "${AGENT_GID}" /dev/null "$ENV_FILE"
-ENV_CONTENT="$(python3 - "$AGENT_HOME" "$PYTHON_BIN" "$DECA_API_BASE_URL" "$DECA_SESSION_ID" "$ACP_RELAY_URL" <<'PY'
+ENV_CONTENT="$(SANDBOX_MODE="$SANDBOX_MODE" python3 - "$AGENT_HOME" "$PYTHON_BIN" "$DECA_API_BASE_URL" "$DECA_SESSION_ID" "$ACP_RELAY_URL" "${COMMAND:-crush}" <<'PY'
 import os, shlex, sys
-home, py_bin, api_base, session_id, relay_url = sys.argv[1:6]
+home, py_bin, api_base, session_id, relay_url, command = sys.argv[1:7]
+mode = os.environ.get("SANDBOX_MODE", "acp")
+# Never pass the workflow job token, the seal key, the state password or
+# the worker token. Only the per-session API key and relay token go in.
 keys = [
     "PATH", "ACP_SESSION_TOKEN", "DECA_API_KEY", "DECA_AGENT_CHAT_SESSION_ID",
-    "GH_TOKEN", "DECA_AGENT_STATE_PASSWORD", "ACP_IDLE_S",
-    "ACP_IDLE_KEEPALIVE_S",
+    "ACP_IDLE_S", "ACP_IDLE_KEEPALIVE_S",
 ]
 values = {key: os.environ.get(key, "") for key in keys}
 values.update({
@@ -186,6 +219,20 @@ values.update({
     "PYTHON_BIN": py_bin,
     "DECA_AGENT_API_BASE_URL": api_base,
 })
+if mode == "terminal":
+    values.update({
+        "TERM": "xterm-256color",
+        "COLUMNS": "120",
+        "LINES": "40",
+        "GIT_TERMINAL_PROMPT": "0",
+        "GIT_ASKPASS": "/deca-harness/git-askpass.sh",
+        "DECA_AGENT_COMMAND": command,
+    })
+    # A user-supplied GitHub token is passed only when the job got one.
+    pat = os.environ.get("SANDBOX_GITHUB_TOKEN", "")
+    if pat:
+        values["GH_TOKEN"] = pat
+        values["GITHUB_TOKEN"] = pat
 for key, value in values.items():
     print(f"{key}={shlex.quote(value)}")
 PY
@@ -195,50 +242,19 @@ if [ -z "$ENV_CONTENT" ]; then
 fi
 printf '%s\n' "$ENV_CONTENT" | as_root tee "$ENV_FILE" >/dev/null
 
-# ── Egress firewall: only allowed hosts (443) and the resolver ───────
-HOSTS="$(python3 - <<'PY'
-import os
-from urllib.parse import urlparse
-hosts = set()
-for raw in (
-    os.environ.get("SANDBOX_ALLOWED_HOSTS", ""),
-    os.environ.get("DECA_API_BASE_URL", ""),
-    os.environ.get("ACP_RELAY_URL", ""),
-):
-    for item in raw.split(","):
-        item = item.strip()
-        if not item:
-            continue
-        parsed = urlparse(item if "://" in item else "//" + item)
-        if parsed.hostname:
-            hosts.add(parsed.hostname)
-print(" ".join(sorted(hosts)))
-PY
-)"
-if [ -z "$HOSTS" ]; then
-  exit 1
-fi
-
-ALLOW_V4=""
-ALLOW_V6=""
-for host in $HOSTS; do
-  v4="$(getent ahostsv4 "$host" 2>/dev/null | awk '{print $1}' | sort -u || true)"
-  v6="$(getent ahostsv6 "$host" 2>/dev/null | awk '{print $1}' | sort -u || true)"
-  ALLOW_V4="$ALLOW_V4 $v4"
-  ALLOW_V6="$ALLOW_V6 $v6"
-done
-ALLOW_V4="$(printf '%s\n' $ALLOW_V4 | sort -u | tr '\n' ' ')"
-ALLOW_V6="$(printf '%s\n' $ALLOW_V6 | sort -u | tr '\n' ' ')"
-if [ -z "${ALLOW_V4// /}" ] && [ -z "${ALLOW_V6// /}" ]; then
-  exit 1
-fi
+# ── Egress firewall: public internet (80/443) and DNS, nothing local ─
+# The runner's own addresses are blocked explicitly. Private ranges,
+# link-local, loopback, multicast and cloud metadata (169.254.169.254 and
+# similar) are rejected before the public allow rule.
+HOST_V4="$(ip -4 -o addr show scope global 2>/dev/null | awk '{print $4}' | cut -d/ -f1 | sort -u | tr '\n' ' ' || true)"
+HOST_V6="$(ip -6 -o addr show scope global 2>/dev/null | awk '{print $4}' | cut -d/ -f1 | sort -u | tr '\n' ' ' || true)"
 
 set_firewall() {
   local tool="$1"
   local uid="$2"
-  local allow="$3"
-  local resolver_tool="$4"
-  shift 4
+  local reject="$3"
+  local block_v4="0.0.0.0/8 10.0.0.0/8 100.64.0.0/10 127.0.0.0/8 169.254.0.0/16 172.16.0.0/12 192.0.0.0/24 192.0.2.0/24 192.168.0.0/16 198.18.0.0/15 198.51.100.0/24 203.0.113.0/24 224.0.0.0/4 240.0.0.0/4"
+  local block_v6="::/128 ::1/128 ::ffff:0:0/96 fc00::/7 fe80::/10 ff00::/8 2001:db8::/32"
   as_root "$tool" -w -N DECA_SANDBOX_OUT 2>/dev/null || as_root "$tool" -w -F DECA_SANDBOX_OUT
   as_root "$tool" -w -A DECA_SANDBOX_OUT -o lo -j ACCEPT
   as_root "$tool" -w -A DECA_SANDBOX_OUT -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT
@@ -253,24 +269,47 @@ set_firewall() {
     as_root "$tool" -w -A DECA_SANDBOX_OUT -d "$ns" -p udp --dport 53 -j ACCEPT
     as_root "$tool" -w -A DECA_SANDBOX_OUT -d "$ns" -p tcp --dport 53 -j ACCEPT
   done
-  for ip in $allow; do
-    as_root "$tool" -w -A DECA_SANDBOX_OUT -d "$ip" -p tcp --dport 443 -j ACCEPT
-  done
-  as_root "$tool" -w -A DECA_SANDBOX_OUT -j REJECT --reject-with "$resolver_tool"
+  if [ "$tool" = "iptables" ]; then
+    for cidr in $block_v4; do
+      as_root "$tool" -w -A DECA_SANDBOX_OUT -d "$cidr" -j REJECT
+    done
+    for ip in $HOST_V4; do
+      as_root "$tool" -w -A DECA_SANDBOX_OUT -d "${ip}/32" -j REJECT
+    done
+  else
+    for cidr in $block_v6; do
+      as_root "$tool" -w -A DECA_SANDBOX_OUT -d "$cidr" -j REJECT
+    done
+    for ip in $HOST_V6; do
+      as_root "$tool" -w -A DECA_SANDBOX_OUT -d "${ip}/128" -j REJECT
+    done
+  fi
+  as_root "$tool" -w -A DECA_SANDBOX_OUT -p tcp -m multiport --dports 80,443 -j ACCEPT
+  as_root "$tool" -w -A DECA_SANDBOX_OUT -j REJECT --reject-with "$reject"
   as_root "$tool" -w -I OUTPUT 1 -m owner --uid-owner "$uid" -j DECA_SANDBOX_OUT
 }
 
-set_firewall iptables "$AGENT_UID" "$ALLOW_V4" icmp-admin-prohibited
+set_firewall iptables "$AGENT_UID" icmp-admin-prohibited
 FW4_ACTIVE=1
 if command -v ip6tables >/dev/null 2>&1; then
-  set_firewall ip6tables "$AGENT_UID" "$ALLOW_V6" icmp6-adm-prohibited
+  set_firewall ip6tables "$AGENT_UID" icmp6-adm-prohibited
   FW6_ACTIVE=1
 else
   exit 1
 fi
 
 # ── Build the child command and the sandbox ──────────────────────────
-if [ "$SANDBOX_MODE" = "claude" ]; then
+if [ "$SANDBOX_MODE" = "probe" ]; then
+  CHILD=( "$PYTHON_BIN" "/home/${AGENT_USER}/work/sandbox_probe.py" )
+elif [ "$SANDBOX_MODE" = "terminal" ]; then
+  CHILD=( "$PYTHON_BIN" "/deca-harness/terminal_runner.py"
+    --relay-url "$ACP_RELAY_URL"
+    --session-token "${ACP_SESSION_TOKEN:-}"
+    --api-base-url "$DECA_API_BASE_URL"
+    --deca-api-key "${DECA_API_KEY:-}"
+    --session-id "$DECA_SESSION_ID"
+    --command "${COMMAND:-crush}" )
+elif [ "$SANDBOX_MODE" = "claude" ]; then
   CHILD=( "$PYTHON_BIN" "/home/${AGENT_USER}/work/acp_claude.py" "$ACP_RELAY_URL" )
 elif [ -f "${WORKSPACE_SRC}/acp_launch.py" ]; then
   CHILD=( "$PYTHON_BIN" "/home/${AGENT_USER}/work/acp_launch.py" /deca-harness/acp_bridge.py "$ACP_RELAY_URL" )
@@ -289,6 +328,7 @@ BWRAP=(
   --new-session
   --unshare-user --unshare-pid --unshare-ipc --unshare-uts --unshare-cgroup-try
   --share-net
+  --hostname deca-sandbox
   --cap-drop ALL
   --clearenv
   --setenv PATH "$PATH"
@@ -305,6 +345,8 @@ BWRAP=(
   --dir "/home/${AGENT_USER}/state"
   --bind "$WORK_DIR" "/home/${AGENT_USER}/work"
   --bind "${AGENT_HOME}/state" "/home/${AGENT_USER}/state"
+  --bind "${AGENT_HOME}/.config" "/home/${AGENT_USER}/.config"
+  --bind "${AGENT_HOME}/.local" "/home/${AGENT_USER}/.local"
 )
 bind_ro_if_exists() {
   if [ -e "$1" ]; then
@@ -320,7 +362,6 @@ done
 # Mount the unsealed harness outside /opt, which is itself a read-only bind.
 BWRAP+=( --ro-bind "${AGENT_HOME}/harness" /deca-harness )
 
-RUNNER_PATH="$PATH"
 printf -v INNER_SCRIPT '%s' "set -a; . /run/deca/env; set +a; exec \"\$PYTHON_BIN\" /home/${AGENT_USER}/work/log_shroud.py -- \"\$@\""
 BWRAP+=( --chdir "/home/${AGENT_USER}/work" -- /bin/bash -c "$INNER_SCRIPT" _ "${CHILD[@]}" )
 
