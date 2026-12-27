@@ -33,6 +33,13 @@ RUN python3 -m pip install --no-cache-dir --break-system-packages websockets
 COPY runner.py /agent/harness/runner.py
 COPY git-askpass.sh /agent/harness/git-askpass.sh
 RUN chmod +x /agent/harness/git-askpass.sh \
-    && git config --global user.name "Deca Agent" \
-    && git config --global user.email "deca-agent@genlabs.dev"
+    && git config --system user.name "Deca Agent" \
+    && git config --system user.email "deca-agent@genlabs.dev" \
+    && useradd --create-home --home-dir /agent/home --shell /bin/bash --uid 10001 agent \
+    && mkdir -p /agent/workspace /agent/home \
+    && chown -R agent:agent /agent/workspace /agent/home \
+    && chown -R root:root /agent/harness \
+    && chmod -R go-w /agent/harness \
+    && chmod 700 /agent/home
+USER agent
 WORKDIR /agent/workspace
