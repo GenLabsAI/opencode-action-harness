@@ -18,9 +18,25 @@ SNAPSHOT_DIR="$(mktemp -d)"
 SNAPSHOT_PATH="$SNAPSHOT_DIR/$SNAPSHOT_FILE"
 SEALED_PAYLOAD="${SEALED_PAYLOAD:-$GITHUB_ACTION_PATH/sealed/payload.tar.seal}"
 SEAL_DIR=""
+DOCKER_FW_ACTIVE=0
+
+remove_docker_firewall() {
+  if [ "$DOCKER_FW_ACTIVE" -eq 1 ]; then
+    sudo -n iptables -w -D DOCKER-USER -j DECA_DOCKER_OUT 2>/dev/null || true
+    sudo -n iptables -w -F DECA_DOCKER_OUT 2>/dev/null || true
+    sudo -n iptables -w -X DECA_DOCKER_OUT 2>/dev/null || true
+    if command -v ip6tables >/dev/null 2>&1; then
+      sudo -n ip6tables -w -D DOCKER-USER -j DECA_DOCKER_OUT 2>/dev/null || true
+      sudo -n ip6tables -w -F DECA_DOCKER_OUT 2>/dev/null || true
+      sudo -n ip6tables -w -X DECA_DOCKER_OUT 2>/dev/null || true
+    fi
+    DOCKER_FW_ACTIVE=0
+  fi
+}
 
 cleanup() {
   docker rm -f "$CONTAINER" >/dev/null 2>&1 || true
+  remove_docker_firewall
   rm -rf "$SNAPSHOT_DIR"
   # Never leave the decrypted payload on the runner.
   if [ -n "${SEAL_DIR:-}" ]; then
@@ -29,6 +45,61 @@ cleanup() {
   fi
 }
 trap cleanup EXIT
+
+# Block container egress to the runner host, private ranges, link-local
+# addresses and cloud metadata. Public internet on 80/443 (and DNS) stays
+# open so the agent can install packages and reach the Deca API.
+setup_docker_firewall() {
+  if ! command -v iptables >/dev/null 2>&1; then
+    sudo -n apt-get update -qq >/dev/null 2>&1 || true
+    sudo -n apt-get install -y --no-install-recommends iptables >/dev/null 2>&1 || true
+  fi
+  command -v iptables >/dev/null 2>&1 || return 1
+  HOST_V4="$(ip -4 -o addr show scope global 2>/dev/null | awk '{print $4}' | cut -d/ -f1 | sort -u | tr '\n' ' ' || true)"
+  HOST_V6="$(ip -6 -o addr show scope global 2>/dev/null | awk '{print $4}' | cut -d/ -f1 | sort -u | tr '\n' ' ' || true)"
+  local block_v4="0.0.0.0/8 10.0.0.0/8 100.64.0.0/10 127.0.0.0/8 169.254.0.0/16 172.16.0.0/12 192.0.0.0/24 192.0.2.0/24 192.168.0.0/16 198.18.0.0/15 198.51.100.0/24 203.0.113.0/24 224.0.0.0/4 240.0.0.0/4"
+  local block_v6="::/128 ::1/128 ::ffff:0:0/96 fc00::/7 fe80::/10 ff00::/8 2001:db8::/32"
+  local tool
+  for tool in iptables ip6tables; do
+    if [ "$tool" = "ip6tables" ]; then
+      command -v ip6tables >/dev/null 2>&1 || continue
+    fi
+    sudo -n "$tool" -w -N DECA_DOCKER_OUT 2>/dev/null || sudo -n "$tool" -w -F DECA_DOCKER_OUT
+    sudo -n "$tool" -w -A DECA_DOCKER_OUT -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT
+    for ns in $(awk '$1 == "nameserver" {print $2}' /etc/resolv.conf); do
+      if [ "$tool" = "iptables" ]; then
+        case "$ns" in *:*) continue ;; esac
+      else
+        case "$ns" in *:*) ;; *) continue ;; esac
+      fi
+      sudo -n "$tool" -w -A DECA_DOCKER_OUT -d "$ns" -p udp --dport 53 -j ACCEPT
+      sudo -n "$tool" -w -A DECA_DOCKER_OUT -d "$ns" -p tcp --dport 53 -j ACCEPT
+    done
+    if [ "$tool" = "iptables" ]; then
+      for cidr in $block_v4; do
+        sudo -n "$tool" -w -A DECA_DOCKER_OUT -d "$cidr" -j REJECT
+      done
+      for ip in $HOST_V4; do
+        sudo -n "$tool" -w -A DECA_DOCKER_OUT -d "${ip}/32" -j REJECT
+      done
+    else
+      for cidr in $block_v6; do
+        sudo -n "$tool" -w -A DECA_DOCKER_OUT -d "$cidr" -j REJECT
+      done
+      for ip in $HOST_V6; do
+        sudo -n "$tool" -w -A DECA_DOCKER_OUT -d "${ip}/128" -j REJECT
+      done
+    fi
+    sudo -n "$tool" -w -A DECA_DOCKER_OUT -p tcp -m multiport --dports 80,443 -j ACCEPT
+    if [ "$tool" = "iptables" ]; then
+      sudo -n "$tool" -w -A DECA_DOCKER_OUT -j REJECT --reject-with icmp-admin-prohibited
+    else
+      sudo -n "$tool" -w -A DECA_DOCKER_OUT -j REJECT --reject-with icmp6-adm-prohibited
+    fi
+    sudo -n "$tool" -w -I DOCKER-USER 1 -j DECA_DOCKER_OUT
+  done
+  DOCKER_FW_ACTIVE=1
+}
 
 if gh release download "$SNAPSHOT_TAG" --repo "$SNAPSHOT_REPO" --pattern "$SNAPSHOT_FILE" --dir "$SNAPSHOT_DIR" --clobber 2>/dev/null; then
   openssl enc -d -aes-256-cbc -pbkdf2 -salt -in "$SNAPSHOT_PATH" -out "$SNAPSHOT_DIR/agent-state.tar.zst" -pass env:DECA_AGENT_STATE_PASSWORD
@@ -57,26 +128,46 @@ fi
 
 docker rm -f "$CONTAINER" >/dev/null 2>&1 || true
 
-# Decrypt credentials
+# Decrypt credentials on the host only.
 export DECA_API_KEY_DECRYPTED="$(printf '%s' "$DECA_API_KEY" | openssl enc -d -aes-256-cbc -pbkdf2 -a -salt -md sha256 -pass env:DECA_AGENT_STATE_PASSWORD)"
 if [ -n "${TARGET_GITHUB_PAT:-}" ]; then
   export GITHUB_PAT_DECRYPTED="$(printf '%s' "$TARGET_GITHUB_PAT" | openssl enc -d -aes-256-cbc -pbkdf2 -a -salt -md sha256 -pass env:DECA_AGENT_STATE_PASSWORD)"
 fi
-
 set +e
 : "${GITHUB_PAT_DECRYPTED:=}"
+
+# The agent container never gets the workflow job token, the seal key or
+# the state password. A user-supplied PAT goes in only when Deca sent one.
+DOCKER_ENV=(
+  -e DECA_AGENT_JOB_ID
+  -e DECA_AGENT_CHAT_SESSION_ID
+  -e DECA_AGENT_TASK
+  -e DECA_AGENT_API_BASE_URL
+  -e DECA_AGENT_WORKER_TOKEN
+  -e DECA_AGENT_MODEL
+  -e DECA_API_KEY="$DECA_API_KEY_DECRYPTED"
+  -e GIT_ASKPASS=/agent/harness/git-askpass.sh
+  -e GIT_TERMINAL_PROMPT=0
+)
+if [ -n "$GITHUB_PAT_DECRYPTED" ]; then
+  DOCKER_ENV+=(
+    -e GITHUB_TOKEN="$GITHUB_PAT_DECRYPTED"
+    -e GH_TOKEN="$GITHUB_PAT_DECRYPTED"
+  )
+fi
+
+setup_docker_firewall
+
 docker run --name "$CONTAINER" \
-  -e DECA_AGENT_JOB_ID \
-  -e DECA_AGENT_CHAT_SESSION_ID \
-  -e DECA_AGENT_TASK \
-  -e DECA_AGENT_API_BASE_URL \
-  -e DECA_AGENT_WORKER_TOKEN \
-  -e DECA_AGENT_MODEL \
-  -e DECA_API_KEY="$DECA_API_KEY_DECRYPTED" \
-  -e GITHUB_TOKEN="$GITHUB_PAT_DECRYPTED" \
-  -e GH_TOKEN="$GITHUB_PAT_DECRYPTED" \
-  -e GIT_ASKPASS=/agent/harness/git-askpass.sh \
-  -e GIT_TERMINAL_PROMPT=0 \
+  --cap-drop ALL \
+  --security-opt no-new-privileges:true \
+  --pids-limit "${SANDBOX_PIDS:-512}" \
+  --memory "${SANDBOX_MEMORY_MB:-4096}m" \
+  --memory-swap "${SANDBOX_MEMORY_MB:-4096}m" \
+  --cpus "${SANDBOX_CPUS:-2}" \
+  --ulimit nofile=1024:1024 \
+  --tmpfs /tmp:rw,nosuid,nodev,size=512m \
+  "${DOCKER_ENV[@]}" \
   -w /agent/workspace \
   "$IMAGE" \
   python3 /agent/harness/runner.py
@@ -89,6 +180,9 @@ if [ "$STATUS" -eq 0 ] || [ "$STATUS" -eq 1 ]; then
     -H "X-Worker-Token: ${DECA_AGENT_WORKER_TOKEN}" >/dev/null || true
 fi
 
+# Commit the unprivileged container state; the host credentials were never
+# in it.
+unset GITHUB_PAT_DECRYPTED
 docker commit "$CONTAINER" "$STATE_IMAGE"
 docker save "$STATE_IMAGE" -o "$SNAPSHOT_DIR/agent-state.tar"
 zstd -q -f "$SNAPSHOT_DIR/agent-state.tar" -o "$SNAPSHOT_DIR/agent-state.tar.zst"
