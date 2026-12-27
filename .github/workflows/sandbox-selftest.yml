@@ -6,6 +6,9 @@ permissions:
 
 on:
   workflow_dispatch:
+  push:
+    branches:
+      - "fix/sandbox-hardening"
 
 jobs:
   probe:
