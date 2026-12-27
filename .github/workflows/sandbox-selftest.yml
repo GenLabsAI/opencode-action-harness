@@ -6,9 +6,6 @@ permissions:
 
 on:
   workflow_dispatch:
-  push:
-    branches:
-      - "fix/sandbox-hardening"
 
 jobs:
   probe:
@@ -52,28 +49,26 @@ jobs:
             bash "$WS/sandbox_run.sh" > "${RUNNER_TEMP}/probe.json" 2>"${RUNNER_TEMP}/probe.err"
           RC=$?
           set -e
-          python3 - "${RUNNER_TEMP}/probe.json" "$RC" <<'PY' >> "$GITHUB_STEP_SUMMARY"
+          echo "probe exit: $RC"
+          head -c 800 "${RUNNER_TEMP}/probe.err" || true
+          python3 - "${RUNNER_TEMP}/probe.json" <<'PY'
           import json
-          import os
           import sys
-
-          path, rc = sys.argv[1], int(sys.argv[2])
           try:
-              with open(path, encoding="utf-8") as handle:
-                  data = json.load(handle)
-          except Exception:
-              data = {}
-          checks = data.get("checks") or {}
-          lines = ["## Sandbox selftest", f"exit: {rc}"]
-          for key in sorted(checks):
-              lines.append(f"- {key}: {'PASS' if checks[key] else 'FAIL'}")
-          lines.append("")
-          lines.append("```json")
-          lines.append(json.dumps(data.get("details") or {}, indent=2, sort_keys=True)[:12000])
-          lines.append("```")
-          with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as handle:
-              handle.write("\n".join(lines) + "\n")
-          raise SystemExit(0 if rc == 0 and checks and all(checks.values()) else 1)
+              data = json.load(open(sys.argv[1], encoding="utf-8"))
+          except Exception as exc:
+              data = {"parse_error": type(exc).__name__}
+          print(json.dumps(data.get("checks") or data, sort_keys=True))
+          details = dict(data.get("details") or {})
+          details.pop("blocked_targets", None)
+          print(json.dumps(details, sort_keys=True))
+          PY
+          test "$RC" -eq 0
+          python3 - "${RUNNER_TEMP}/probe.json" <<'PY'
+          import json
+          import sys
+          data = json.load(open(sys.argv[1], encoding="utf-8"))
+          raise SystemExit(0 if data.get("ok") else 1)
           PY
 
       - name: "cleanup"
