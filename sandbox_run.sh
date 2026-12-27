@@ -362,7 +362,12 @@ done
 # Mount the unsealed harness outside /opt, which is itself a read-only bind.
 BWRAP+=( --ro-bind "${AGENT_HOME}/harness" /deca-harness )
 
-printf -v INNER_SCRIPT '%s' "set -a; . /run/deca/env; set +a; exec \"\$PYTHON_BIN\" /home/${AGENT_USER}/work/log_shroud.py -- \"\$@\""
+if [ "$SANDBOX_MODE" = "probe" ]; then
+  # The self-test probe must return its JSON result to the test step.
+  printf -v INNER_SCRIPT '%s' "set -a; . /run/deca/env; set +a; exec \"\$@\""
+else
+  printf -v INNER_SCRIPT '%s' "set -a; . /run/deca/env; set +a; exec \"\$PYTHON_BIN\" /home/${AGENT_USER}/work/log_shroud.py -- \"\$@\""
+fi
 BWRAP+=( --chdir "/home/${AGENT_USER}/work" -- /bin/bash -c "$INNER_SCRIPT" _ "${CHILD[@]}" )
 
 run_limited() {
