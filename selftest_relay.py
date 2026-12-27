@@ -11,13 +11,13 @@ LOG_PATH = sys.argv[1] if len(sys.argv) > 1 else "/tmp/selftest_relay.log"
 
 SETUP = r'''#!/bin/sh
 set -u
-cd "$(pwd)"
 echo "[probe] setup-start"
 echo "[probe] uid: $(id -u) host: $(hostname)"
 echo "[probe] secret-env: $(env | grep -cE '^(GH_TOKEN|GITHUB_TOKEN|DECA_AGENT_STATE_PASSWORD|SEAL_KEY|DECA_AGENT_WORKER_TOKEN|TARGET_GITHUB_PAT)=' || true)"
-echo "[probe] envfile-secret: $(grep -cE '^(GH_TOKEN|GITHUB_TOKEN|DECA_AGENT_STATE_PASSWORD|SEAL_KEY|DECA_AGENT_WORKER_TOKEN|TARGET_GITHUB_PAT)=' /run/deca/env || true)"
-echo "[probe] gitconfig-extraheader: $(grep -c 'extraheader' .git/config || true)"
-echo "[probe] gitconfig-token: $(grep -c 'AUTHORIZATION' .git/config || true)"
+echo "[probe] envfile-secret: $(grep -cE '^(GH_TOKEN|GITHUB_TOKEN|DECA_AGENT_STATE_PASSWORD|SEAL_KEY|DECA_AGENT_WORKER_TOKEN|TARGET_GITHUB_PAT)=' /run/deca/env 2>/dev/null || echo 0)"
+echo "[probe] gitconfig-extraheader: $(grep -c 'extraheader' /home/decaagent/work/.git/config 2>/dev/null || echo 0)"
+echo "[probe] gitconfig-token: $(grep -c 'AUTHORIZATION' /home/decaagent/work/.git/config 2>/dev/null || echo 0)"
+echo "[probe] repo-file: $([ -f /home/decaagent/work/sandbox_probe.py ] && echo present || echo absent)"
 echo "[probe] docker-sock: $([ -e /var/run/docker.sock ] && echo present || echo absent)"
 echo "[probe] home-runner: $([ -e /home/runner ] && echo present || echo absent)"
 echo "[probe] srv-sandbox: $([ -e /srv/deca-sandbox ] && echo present || echo absent)"
@@ -27,7 +27,8 @@ echo "[probe] api: $(curl -s -m 15 -o /dev/null -w '%{http_code}' https://api.ge
 echo "[probe] api-dummy: $(curl -s -m 15 -o /dev/null -w '%{http_code}' -H 'Authorization: Bearer deca_oc_SANDBOX_DUMMY_KEY' https://api.genlabs.dev/deca/v1/models || echo fail)"
 echo "[probe] github: $(curl -s -m 15 -o /dev/null -w '%{http_code}' https://api.github.com/ || echo fail)"
 echo "[probe] command: $(echo probe-ok)"
-echo "[probe] write: $(echo ok > .probe-write && cat .probe-write && rm -f .probe-write)"
+echo "[probe] write: $(cd /home/decaagent/work && echo ok > .probe-write && cat .probe-write && rm -f .probe-write)"
+cd /home/decaagent/work
 python3 sandbox_probe.py 2>&1 | head -c 6000
 echo ""
 echo "[probe] done"
@@ -66,7 +67,7 @@ async def runner(request):
                 "git_token": "",
                 "resume_key": "sandbox-hardening-test",
                 "setup_script": SETUP,
-                "setup_hash": "probe1",
+                "setup_hash": "probe2",
                 "resume_script": "",
             }))
             await asyncio.sleep(0.5)
