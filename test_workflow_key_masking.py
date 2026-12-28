@@ -155,6 +155,64 @@ class WorkflowKeyMaskingTest(unittest.TestCase):
         self.assertNotIn("deca-log:", shroud)
         self.assertNotRegex(shroud, r"_safe_print\(\s*\"[^\"]*[A-Za-z]{2,}", "readable shroud line")
 
+    def test_sandbox_env_keeps_host_secrets_out(self):
+        sandbox = (HERE / "sandbox_run.sh").read_text(encoding="utf-8")
+        keys_block = re.search(r"keys = \[(.*?)\]", sandbox, re.S)
+        self.assertIsNotNone(keys_block)
+        keys = re.findall(r'"([A-Z0-9_]+)"', keys_block.group(1))
+        self.assertNotIn("GH_TOKEN", keys)
+        self.assertNotIn("GITHUB_TOKEN", keys)
+        self.assertNotIn("DECA_AGENT_STATE_PASSWORD", keys)
+        self.assertIn("DECA_API_KEY", keys)
+        self.assertIn("ACP_SESSION_TOKEN", keys)
+
+        builder = re.search(
+            r"python3 - \"\$AGENT_HOME\".*?<<'PY'\n(.*?)\nPY",
+            sandbox,
+            re.S,
+        )
+        self.assertIsNotNone(builder)
+        fake_env = dict(os.environ)
+        fake_env.update(
+            {
+                "GH_TOKEN": "fake-workflow-token",
+                "GITHUB_TOKEN": "fake-workflow-token",
+                "DECA_AGENT_STATE_PASSWORD": "fake-state-password",
+                "DECA_API_KEY": "fake-deca-key",
+                "ACP_SESSION_TOKEN": "fake-relay-token",
+                "SANDBOX_MODE": "acp",
+            }
+        )
+        fake_env.pop("SANDBOX_GITHUB_TOKEN", None)
+        done = subprocess.run(
+            [
+                sys.executable,
+                "-",
+                "/home/decaagent",
+                "/usr/bin/python3",
+                "https://api.genlabs.dev",
+                "sid",
+                "wss://relay.invalid",
+                "crush",
+            ],
+            input=builder.group(1),
+            env=fake_env,
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+        self.assertEqual(done.returncode, 0, done.stderr)
+        emitted = {
+            line.split("=", 1)[0]: line.split("=", 1)[1]
+            for line in done.stdout.splitlines()
+            if "=" in line
+        }
+        self.assertNotIn("GH_TOKEN", emitted)
+        self.assertNotIn("GITHUB_TOKEN", emitted)
+        self.assertNotIn("DECA_AGENT_STATE_PASSWORD", emitted)
+        self.assertEqual(emitted.get("DECA_API_KEY"), "fake-deca-key")
+        self.assertEqual(emitted.get("ACP_SESSION_TOKEN"), "fake-relay-token")
+
     def test_mask_script_masks_every_input_including_prompt(self):
         inputs = {
             "deca_api_key": FAKE_KEY,
