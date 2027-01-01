@@ -34,6 +34,7 @@ import sys
 from urllib.parse import unquote
 
 import acp_questions
+import relay_reconnect
 
 # Directory override, so the workflow decides where files land.
 DIR_ENV = "ACP_ATTACHMENTS_DIR"
@@ -218,6 +219,7 @@ def main(argv=None) -> None:
     install(directory)
     print(f"acp attachments: folder {directory}", file=sys.stderr, flush=True)
     acp_questions.install()
+    relay_reconnect.install()
     print("acp questions: ask tool hook installed", file=sys.stderr, flush=True)
     sys.path.insert(0, os.path.dirname(bridge))
     sys.argv = [bridge, relay_url]
