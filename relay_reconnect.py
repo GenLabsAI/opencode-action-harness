@@ -10,6 +10,7 @@ handshake means the relay no longer knows the session, so it stops as before.
 from __future__ import annotations
 
 import asyncio
+import os
 import sys
 import threading
 import time
@@ -327,17 +328,17 @@ class SyncReconnectingWebSocket:
 
 
 def install():
-    def async_factory(uri, *args, **kwargs):
-        return ReconnectingWebSocket(async_connect, uri, kwargs)
+    harness_dir = "/deca-harness"
+    if os.path.isdir(harness_dir) and harness_dir not in sys.path:
+        sys.path.insert(0, harness_dir)
 
+    async_factory = None
     async_connect = None
     try:
         import websockets
         from websockets.asyncio.client import connect as async_connect
-    except Exception:
-        websockets = None
-    if async_connect is not None:
-        websockets.connect = async_factory
+        websockets.connect = lambda uri, *args, **kwargs: ReconnectingWebSocket(async_connect, uri, kwargs)
+        async_factory = websockets.connect
         for mod_name in ("websockets.asyncio.client", "websockets.client", "websockets.legacy.client"):
             try:
                 module = __import__(mod_name, fromlist=["connect"])
@@ -345,12 +346,13 @@ def install():
                     module.connect = async_factory
             except Exception:
                 pass
+    except Exception as exc:
+        websockets = None
+        print(f"relay reconnect: async install failed: {type(exc).__name__}: {exc}",
+              file=sys.stderr, flush=True)
     sync_client = None
     try:
         import websockets.sync.client as sync_client
-    except Exception:
-        pass
-    if sync_client is not None:
         orig_sync = sync_client.connect
         def sync_factory(uri, *args, **kwargs):
             return SyncReconnectingWebSocket(orig_sync, uri, args, kwargs)
@@ -361,3 +363,11 @@ def install():
                 sync_module.connect = sync_factory
         except Exception:
             pass
+    except Exception as exc:
+        print(f"relay reconnect: sync install failed: {type(exc).__name__}: {exc}",
+              file=sys.stderr, flush=True)
+    print(
+        f"relay reconnect: installed async={async_factory is not None} sync={sync_client is not None} "
+        f"websockets={getattr(websockets, '__version__', None)} at {getattr(websockets, '__file__', None)}",
+        file=sys.stderr, flush=True,
+    )
