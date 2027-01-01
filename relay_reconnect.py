@@ -1,31 +1,22 @@
 """Reconnect the ACP bridge's runner WebSocket across relay process restarts.
 
-The bridge is sealed and exits when its runner socket drops.  The relay now
-keeps the session in Postgres, so a replacement API process accepts the same
-session id/token.  This wrapper hides the socket drop from the bridge: recv
-and send wait for a fresh connection and retry the operation.  A 1008 close
-or 401/403/404 handshake means the relay no longer knows the session, so it
-stops as before.
+The bridge exits when its runner socket drops.  The relay keeps the session
+in Postgres, so a replacement API process accepts the same session id/token.
+This wrapper hides the socket drop from the bridge: recv and send wait for a
+fresh connection and retry the operation.  A 1008 close or 401/403/404
+handshake means the relay no longer knows the session, so it stops as before.
 """
 
 from __future__ import annotations
 
 import asyncio
 import sys
+import threading
+import time
 
-_CLOSED = None
 
-
-def _closed_exc():
-    global _CLOSED
-    if _CLOSED is None:
-        try:
-            from websockets.exceptions import ConnectionClosedError
-        except Exception:  # pragma: no cover
-            class ConnectionClosedError(Exception):
-                pass
-        _CLOSED = ConnectionClosedError
-    return _CLOSED
+def _status_of(exc):
+    return getattr(getattr(exc, "response", None), "status_code", None)
 
 
 class ReconnectingWebSocket:
@@ -55,17 +46,14 @@ class ReconnectingWebSocket:
                 except asyncio.CancelledError:
                     raise
                 except Exception as exc:
-                    status = getattr(getattr(exc, "response", None), "status_code", None)
+                    status = _status_of(exc)
                     if status in (401, 403, 404):
                         raise ConnectionError(f"relay rejected reconnect: {status}") from exc
-                    print(
-                        f"relay reconnect: retry in {delay:.1f}s ({type(exc).__name__})",
-                        file=sys.stderr,
-                        flush=True,
-                    )
+                    print(f"relay reconnect: retry in {delay:.1f}s ({type(exc).__name__})",
+                          file=sys.stderr, flush=True)
                     await asyncio.sleep(delay)
                     delay = min(delay * 2.0, 5.0)
-            raise _closed_exc()(None, None)
+            raise RuntimeError("relay socket closed")
 
     async def _drop(self, bad):
         async with self._lock:
@@ -82,29 +70,24 @@ class ReconnectingWebSocket:
     async def recv(self, *args, **kwargs):
         while True:
             if self._closing:
-                raise _closed_exc()(None, None)
+                raise RuntimeError("relay socket closed")
             ws = await self._ensure()
             try:
                 return await ws.recv(*args, **kwargs)
             except asyncio.CancelledError:
                 raise
             except Exception as exc:
-                if self._closing:
+                if self._closing or self._fatal(ws):
                     raise
-                if self._fatal(ws):
-                    raise
-                print(
-                    f"relay reconnect: recv lost ({type(exc).__name__})",
-                    file=sys.stderr,
-                    flush=True,
-                )
+                print(f"relay reconnect: recv lost ({type(exc).__name__})",
+                      file=sys.stderr, flush=True)
                 await asyncio.sleep(0.1)
                 await self._drop(ws)
 
     async def send(self, message):
         while True:
             if self._closing:
-                raise _closed_exc()(None, None)
+                raise RuntimeError("relay socket closed")
             ws = await self._ensure()
             try:
                 await ws.send(message)
@@ -112,15 +95,10 @@ class ReconnectingWebSocket:
             except asyncio.CancelledError:
                 raise
             except Exception as exc:
-                if self._closing:
+                if self._closing or self._fatal(ws):
                     raise
-                if self._fatal(ws):
-                    raise
-                print(
-                    f"relay reconnect: send lost ({type(exc).__name__})",
-                    file=sys.stderr,
-                    flush=True,
-                )
+                print(f"relay reconnect: send lost ({type(exc).__name__})",
+                      file=sys.stderr, flush=True)
                 await asyncio.sleep(0.1)
                 await self._drop(ws)
 
@@ -193,18 +171,189 @@ class ReconnectingWebSocket:
         raise AttributeError(name)
 
 
+class SyncReconnectingWebSocket:
+    def __init__(self, orig_connect, uri, args, kwargs):
+        self._orig_connect = orig_connect
+        self._uri = uri
+        self._args = tuple(args)
+        self._kwargs = dict(kwargs)
+        self._ws = None
+        self._closing = False
+        self._lock = threading.Lock()
+
+    def _open(self, ws):
+        if ws is None:
+            return False
+        try:
+            if getattr(ws, "close_code", None) is not None:
+                return False
+            return getattr(ws, "state", None) is None or str(getattr(ws, "state")).endswith("OPEN")
+        except Exception:
+            return False
+
+    def _ensure(self):
+        ws = self._ws
+        if self._open(ws):
+            return ws
+        with self._lock:
+            ws = self._ws
+            if self._open(ws):
+                return ws
+            delay = 0.5
+            while not self._closing:
+                try:
+                    ws = self._orig_connect(self._uri, *self._args, **self._kwargs)
+                    self._ws = ws
+                    print("relay reconnect: attached", file=sys.stderr, flush=True)
+                    return ws
+                except Exception as exc:
+                    status = _status_of(exc)
+                    if status in (401, 403, 404):
+                        raise ConnectionError(f"relay rejected reconnect: {status}") from exc
+                    print(f"relay reconnect: retry in {delay:.1f}s ({type(exc).__name__})",
+                          file=sys.stderr, flush=True)
+                    time.sleep(delay)
+                    delay = min(delay * 2.0, 5.0)
+            raise RuntimeError("relay socket closed")
+
+    def _drop(self, bad):
+        with self._lock:
+            if self._ws is bad:
+                try:
+                    bad.close()
+                except Exception:
+                    pass
+                self._ws = None
+
+    def _fatal(self, ws):
+        return getattr(ws, "close_code", None) == 1008
+
+    def recv(self, *args, **kwargs):
+        while True:
+            if self._closing:
+                raise RuntimeError("relay socket closed")
+            ws = self._ensure()
+            try:
+                return ws.recv(*args, **kwargs)
+            except TimeoutError:
+                raise
+            except Exception as exc:
+                if self._closing or self._fatal(ws):
+                    raise
+                print(f"relay reconnect: recv lost ({type(exc).__name__})",
+                      file=sys.stderr, flush=True)
+                time.sleep(0.1)
+                self._drop(ws)
+
+    def send(self, message):
+        while True:
+            if self._closing:
+                raise RuntimeError("relay socket closed")
+            ws = self._ensure()
+            try:
+                ws.send(message)
+                return
+            except Exception as exc:
+                if self._closing or self._fatal(ws):
+                    raise
+                print(f"relay reconnect: send lost ({type(exc).__name__})",
+                      file=sys.stderr, flush=True)
+                time.sleep(0.1)
+                self._drop(ws)
+
+    def ping(self, *args, **kwargs):
+        while True:
+            ws = self._ensure()
+            try:
+                return ws.ping(*args, **kwargs)
+            except Exception:
+                if self._closing:
+                    raise
+                self._drop(ws)
+
+    def pong(self, *args, **kwargs):
+        ws = self._ensure()
+        return ws.pong(*args, **kwargs)
+
+    def close(self, *args, **kwargs):
+        self._closing = True
+        ws = self._ws
+        self._ws = None
+        if ws is not None:
+            try:
+                ws.close(*args, **kwargs)
+            except Exception:
+                pass
+
+    def __enter__(self):
+        self._ensure()
+        return self
+
+    def __exit__(self, exc_type, exc, tb):
+        self.close()
+        return False
+
+    def __iter__(self):
+        return self
+
+    def __next__(self):
+        while True:
+            if self._closing:
+                raise StopIteration
+            ws = self._ensure()
+            try:
+                return ws.recv()
+            except TimeoutError:
+                raise
+            except Exception as exc:
+                if self._closing or self._fatal(ws):
+                    raise StopIteration from exc
+                self._drop(ws)
+
+    @property
+    def closed(self):
+        return self._closing or not self._open(self._ws)
+
+    @property
+    def close_code(self):
+        ws = self._ws
+        return None if ws is None else getattr(ws, "close_code", None)
+
+    def __getattr__(self, name):
+        ws = self._ws
+        if ws is not None:
+            return getattr(ws, name)
+        raise AttributeError(name)
+
+
 def install():
     try:
         import websockets
         from websockets.asyncio.client import connect as async_connect
     except Exception:
-        return
-    orig = async_connect
-    def factory(uri, *args, **kwargs):
-        return ReconnectingWebSocket(orig, uri, kwargs)
-    websockets.connect = factory
+        websockets = None
+        async_connect = None
+    if websockets is not None and async_connect is not None:
+        def async_factory(uri, *args, **kwargs):
+            return ReconnectingWebSocket(async_connect, uri, kwargs)
+        websockets.connect = async_factory
+        try:
+            import websockets.asyncio.client as client_module
+            client_module.connect = async_factory
+        except Exception:
+            pass
     try:
-        import websockets.asyncio.client as client_module
-        client_module.connect = factory
+        import websockets.sync.client as sync_client
     except Exception:
-        pass
+        sync_client = None
+    if sync_client is not None:
+        orig_sync = sync_client.connect
+        def sync_factory(uri, *args, **kwargs):
+            return SyncReconnectingWebSocket(orig_sync, uri, args, kwargs)
+        sync_client.connect = sync_factory
+        try:
+            import websockets.sync as sync_module
+            if hasattr(sync_module, "connect"):
+                sync_module.connect = sync_factory
+        except Exception:
+            pass
