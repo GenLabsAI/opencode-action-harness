@@ -327,25 +327,29 @@ class SyncReconnectingWebSocket:
 
 
 def install():
+    def async_factory(uri, *args, **kwargs):
+        return ReconnectingWebSocket(async_connect, uri, kwargs)
+
+    async_connect = None
     try:
         import websockets
         from websockets.asyncio.client import connect as async_connect
     except Exception:
         websockets = None
-        async_connect = None
-    if websockets is not None and async_connect is not None:
-        def async_factory(uri, *args, **kwargs):
-            return ReconnectingWebSocket(async_connect, uri, kwargs)
+    if async_connect is not None:
         websockets.connect = async_factory
-        try:
-            import websockets.asyncio.client as client_module
-            client_module.connect = async_factory
-        except Exception:
-            pass
+        for mod_name in ("websockets.asyncio.client", "websockets.client", "websockets.legacy.client"):
+            try:
+                module = __import__(mod_name, fromlist=["connect"])
+                if hasattr(module, "connect"):
+                    module.connect = async_factory
+            except Exception:
+                pass
+    sync_client = None
     try:
         import websockets.sync.client as sync_client
     except Exception:
-        sync_client = None
+        pass
     if sync_client is not None:
         orig_sync = sync_client.connect
         def sync_factory(uri, *args, **kwargs):
