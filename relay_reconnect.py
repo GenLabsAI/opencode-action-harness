@@ -31,10 +31,14 @@ class ReconnectingWebSocket:
 
     async def _ensure(self):
         ws = self._ws
+        if self._fatal(ws):
+            raise ConnectionError("relay closed the session (1008)")
         if ws is not None and not getattr(ws, "closed", False):
             return ws
         async with self._lock:
             ws = self._ws
+            if self._fatal(ws):
+                raise ConnectionError("relay closed the session (1008)")
             if ws is not None and not getattr(ws, "closed", False):
                 return ws
             delay = 0.5
@@ -194,10 +198,14 @@ class SyncReconnectingWebSocket:
 
     def _ensure(self):
         ws = self._ws
+        if self._fatal(ws):
+            raise ConnectionError("relay closed the session (1008)")
         if self._open(ws):
             return ws
         with self._lock:
             ws = self._ws
+            if self._fatal(ws):
+                raise ConnectionError("relay closed the session (1008)")
             if self._open(ws):
                 return ws
             delay = 0.5
